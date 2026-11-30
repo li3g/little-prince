@@ -114,7 +114,7 @@ Install it from the Store in [Gizlet Launcher for Windows](https://github.com/gi
 ./scripts/package.ps1
 ```
 
-It writes `dist/io.github.lioagi.littleprince-<version>-x86_64-pc-windows-msvc-full.gzl`, which the Launcher can also import. The C runtime is linked statically (`.cargo/config.toml`), so the game needs nothing else installed.
+It writes `dist/io.github.li3g.littleprince-<version>-x86_64-pc-windows-msvc-full.gzl`, which the Launcher can also import. The C runtime is linked statically (`.cargo/config.toml`), so the game needs nothing else installed.
 
 ## Run on Gizlet OS
 
@@ -124,7 +124,7 @@ Install Python 3.11 or newer, [zig](https://ziglang.org), and the Rust `aarch64-
 
 ```sh
 GIZLET_RAYLIB_LIB=/path/to/folder/with/libraylib.so scripts/package.sh
-scp dist/io.github.lioagi.littleprince-0.3.4-aarch64-unknown-linux-gnu-lite.gzl root@DEVICE:/tmp/littleprince.gzl
+scp dist/io.github.li3g.littleprince-0.3.4-aarch64-unknown-linux-gnu-lite.gzl root@DEVICE:/tmp/littleprince.gzl
 ssh root@DEVICE 'gizlet install /tmp/littleprince.gzl'
 ```
 
