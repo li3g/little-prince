@@ -72,6 +72,7 @@ for target in "$@"; do
     cp assets/npc/lamplighter.glb assets/npc/fox.glb "$out/assets/npc/"
     cp assets/npc/LICENSE.txt "$out/licenses/lamplighter-and-fox-models-CC0.txt"
     cp assets/fonts/Inter-OFL.txt "$out/licenses/inter-OFL.txt"
+    cp assets/fonts/ttf-parser-MIT.txt "$out/licenses/"
     cp assets/fonts/SpaceGrotesk-OFL.txt "$out/licenses/space-grotesk-OFL.txt"
     cp assets/fonts/DroidSansFallback-LICENSE.txt "$out/licenses/droid-sans-fallback-Apache-2.0.txt"
     "$python" scripts/pack.py "$out" "$target"

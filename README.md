@@ -52,7 +52,9 @@ A 3D game for [Gizlet OS](https://github.com/gizlet/os) handhelds such as the R3
 
 ## Play on a Mac
 
-The Store has no Mac package yet (see [Release](#release)), so run it from source. You need [rustup](https://rustup.rs), CMake (raylib-sys builds raylib for the desktop) and [Git LFS](https://git-lfs.com) for the model, fonts and images.
+The Store has no Mac package yet (see [Release](#release)), so run it from source. You need [rustup](https://rustup.rs), CMake (raylib-sys builds raylib for the desktop) and [Git LFS](https://git-lfs.com) for the models and images.
+
+The interface uses [rayui v0.1.1](https://github.com/gizlet/rayui/releases/tag/v0.1.1) for text drawing and measurement. To preview the Runtime typeface on a desktop, set `GIZLET_FONT_DIR` to the directory containing `GizletSans-Regular.ttf` and `GizletSans-Bold.ttf`. With the variable unset or an incomplete font pair, rayui uses its bundled fonts. Use the `dialog-long`, `chapter`, `turn`, `journal` and `settings` capture scenes with `LITTLEPRINCE_WINDOW=640x480` to check both font paths.
 
 ```sh
 git lfs install
@@ -190,7 +192,7 @@ The game runs on macOS, and `scripts/package.sh` can build `aarch64-apple-darwin
 | `src/input.rs`, `src/evdev.rs` | Keyboard, gamepads and the handheld's evdev devices (from [gizlet/overeaten](https://github.com/gizlet/overeaten)) |
 | `src/input_config.rs`, `tests/desktop-input-*.json` | The Launchers' key and controller mapping, copied from [gizlet/skill](https://github.com/gizlet/skill/tree/main/skills/gizlet-dev/assets/desktop-input) with its shared test cases |
 | `scripts/package.sh`, `scripts/pack.py`, `scripts/zig-cc`, `scripts/msvc-static-crt.cmake` | The Gizlet OS, Windows and macOS builds and `.gzl` packaging |
-| `assets/` | The hero, the lamplighter and the fox, fonts and the icon |
+| `assets/` | The hero, the lamplighter and the fox, fallback font notices and the icon |
 | `scripts/npc.py` | Turns Quaternius's models into the lamplighter and the fox (run with Blender) |
 
 ## License
