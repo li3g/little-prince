@@ -1,27 +1,9 @@
-//! Interface strings in Simplified Chinese and English, and font atlases
-//! holding exactly their characters.
-//!
-//! Latin text uses Inter SemiBold and titles Space Grotesk Bold (both SIL Open
-//! Font License); Chinese, Japanese and Korean come from the full Droid Sans
-//! Fallback (Apache 2.0). raylib reads one font file per atlas, so each atlas
-//! is assembled here, as in gizlet/os's launcher: glyphs below U+2E80 come from
-//! the Latin face, the rest from Droid, shifted onto the Latin face's baseline.
+//! Bilingual interface strings and rayui text on the game's 640×480 canvas.
 
-use raylib_sys::{self as ffi, Color, Font, GlyphInfo, Rectangle, Vector2};
-use std::collections::BTreeSet;
-use std::ffi::{CStr, CString};
-
-static INTER: &[u8] = include_bytes!("../assets/fonts/Inter-SemiBold.ttf");
-static GROTESK: &[u8] = include_bytes!("../assets/fonts/SpaceGrotesk-Bold.ttf");
-static DROID: &[u8] = include_bytes!("../assets/fonts/DroidSansFallbackFull.ttf");
-
-const CJK_START: i32 = 0x2E80;
-const PADDING: i32 = 4;
-/// Droid's ideographs are rasterized this much larger than the Latin face's
-/// pixel height, so that Chinese stands as large as the Latin text beside it:
-/// Droid's em is 1.08 times smaller for the same height, and its strokes are
-/// lighter than Inter SemiBold's.
-const CJK_SCALE: f32 = 1.12;
+use raylib_sys::Color;
+use rayui::paint::Painter;
+use rayui::platform::fonts::{Fonts as SharedFonts, Weight as SharedWeight};
+use std::cell::RefCell;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Lang {
@@ -504,18 +486,6 @@ pub fn s(t: T, l: Lang) -> &'static str {
 /// Characters the HUD draws outside the tables above.
 const EXTRA: &str = "·×°%/:.-+→←…（）《》：，、“”éÉ ";
 
-pub fn codepoints() -> BTreeSet<i32> {
-    // '|' is left out: Inter's is taller than the atlas line.
-    let mut set: BTreeSet<i32> = (32..127).filter(|&c| c != '|' as i32).collect();
-    for t in ALL {
-        for l in [Lang::Zh, Lang::En] {
-            set.extend(s(t, l).chars().map(|c| c as i32));
-        }
-    }
-    set.extend(EXTRA.chars().map(|c| c as i32));
-    set
-}
-
 #[derive(Clone, Copy, PartialEq)]
 pub enum Align {
     Left,
@@ -529,121 +499,37 @@ pub enum Weight {
     Display,
 }
 
-/// The baseline as a fraction of the pixel height raylib scales a face to,
-/// from the `hhea` table: ascender / (ascender - descender).
-fn baseline(font: &[u8]) -> f32 {
-    let u16_at = |o: usize| font.get(o..o + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
-    let u32_at = |o: usize| font.get(o..o + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
-    let tables = u16_at(4).unwrap_or(0) as usize;
-    for i in 0..tables {
-        let entry = 12 + i * 16;
-        if font.get(entry..entry + 4) == Some(b"hhea") {
-            let Some(offset) = u32_at(entry + 8) else { break };
-            let ascender = u16_at(offset as usize + 4).unwrap_or(0) as i16 as f32;
-            let descender = u16_at(offset as usize + 6).unwrap_or(0) as i16 as f32;
-            if ascender - descender > 0.0 {
-                return ascender / (ascender - descender);
-            }
+impl From<Weight> for SharedWeight {
+    fn from(weight: Weight) -> Self {
+        match weight {
+            Weight::Text => Self::Regular,
+            Weight::Display => Self::Display,
         }
     }
-    0.8
 }
 
-fn glyphs(font: &[u8], px: i32, codepoints: &[i32]) -> Vec<GlyphInfo> {
-    if codepoints.is_empty() {
-        return Vec::new();
-    }
-    let mut count = 0;
-    unsafe {
-        let ptr = ffi::LoadFontData(
-            font.as_ptr(),
-            font.len() as i32,
-            px,
-            codepoints.as_ptr(),
-            codepoints.len() as i32,
-            ffi::FontType::FONT_DEFAULT as i32,
-            &mut count,
-        );
-        if ptr.is_null() {
-            return Vec::new();
-        }
-        let out = std::slice::from_raw_parts(ptr, count.max(0) as usize).to_vec();
-        // The glyph images now belong to `out`; only the array is freed.
-        ffi::MemFree(ptr.cast());
-        out
-    }
-}
-
-fn build(latin: &[u8], px: i32, codepoints: &BTreeSet<i32>) -> Font {
-    let (lat, cjk): (Vec<i32>, Vec<i32>) = codepoints.iter().partition(|&&c| c < CJK_START);
-    let mut all = glyphs(latin, px, &lat);
-    let cjk_px = (px as f32 * CJK_SCALE).round() as i32;
-    let shift = (baseline(latin) * px as f32 - baseline(DROID) * cjk_px as f32).round() as i32;
-    for mut g in glyphs(DROID, cjk_px, &cjk) {
-        g.offsetY += shift;
-        all.push(g);
-    }
-    unsafe {
-        let size = std::mem::size_of::<GlyphInfo>() * all.len().max(1);
-        let array = ffi::MemAlloc(size as u32) as *mut GlyphInfo;
-        std::ptr::copy_nonoverlapping(all.as_ptr(), array, all.len());
-        let mut recs: *mut Rectangle = std::ptr::null_mut();
-        let atlas = ffi::GenImageFontAtlas(array, &mut recs, all.len() as i32, px, PADDING, 0);
-        let texture = ffi::LoadTextureFromImage(atlas);
-        ffi::UnloadImage(atlas);
-        ffi::SetTextureFilter(texture, ffi::TextureFilter::TEXTURE_FILTER_BILINEAR as i32);
-        Font { baseSize: px, glyphCount: all.len() as i32, glyphPadding: PADDING, texture, recs, glyphs: array }
-    }
-}
-
-/// Atlases at a few sizes, rasterized at the UI zoom so text stays sharp on
-/// a large desktop window. Sizes are in 640×480 canvas pixels.
 pub struct Fonts {
-    faces: Vec<(Weight, f32, Font)>,
-    zoom: f32,
+    painter: RefCell<Painter>,
 }
 
 impl Fonts {
     pub fn new(zoom: f32) -> Fonts {
-        let set = codepoints();
-        let mut faces = Vec::new();
-        for (w, sizes, face) in [
-            (Weight::Text, &[11.0, 15.0, 16.0, 17.0, 18.0, 20.0, 22.0][..], INTER),
-            (Weight::Display, &[28.0, 56.0][..], GROTESK),
-        ] {
-            for &px in sizes {
-                faces.push((w, px, build(face, (px * zoom).round() as i32, &set)));
-            }
-        }
-        Fonts { faces, zoom }
+        let labels = ALL.into_iter().flat_map(|key| [s(key, Lang::Zh), s(key, Lang::En)]).chain([EXTRA]);
+        let mut painter = Painter::new(SharedFonts::new(labels), Default::default());
+        painter.scale = 1.0;
+        painter.dpi = zoom.round().max(1.0);
+        Fonts { painter: RefCell::new(painter) }
     }
 
-    fn pick(&self, w: Weight, size: f32) -> Font {
-        let mut best = None;
-        for (fw, px, f) in &self.faces {
-            if *fw == w {
-                best = Some(*f);
-                if *px >= size - 0.5 {
-                    break;
-                }
-            }
+    pub fn begin_frame(&mut self, zoom: f32) {
+        if self.painter.get_mut().dpi != zoom.round().max(1.0) {
+            *self = Self::new(zoom);
         }
-        best.expect("fonts")
+        self.painter.get_mut().begin_frame();
     }
 
     pub fn measure(&self, s: &str, size: f32, w: Weight) -> f32 {
-        let text = CString::new(s).unwrap_or_default();
-        Self::width(self.pick(w, size), &text, size)
-    }
-
-    fn width(font: Font, text: &CStr, size: f32) -> f32 {
-        unsafe { ffi::MeasureTextEx(font, text.as_ptr(), size, 0.0).x }
-    }
-
-    fn draw_text(&self, font: Font, text: &CStr, x: f32, y: f32, size: f32, color: Color) {
-        // Snap to device pixels so small text does not blur.
-        let snap = |v: f32| (v * self.zoom).round() / self.zoom;
-        unsafe { ffi::DrawTextEx(font, text.as_ptr(), Vector2 { x: snap(x), y: snap(y) }, size, 0.0, color) };
+        self.painter.borrow_mut().measure(s, size, w.into())
     }
 
     fn align_x(x: f32, width: f32, align: Align) -> f32 {
@@ -655,41 +541,20 @@ impl Fonts {
     }
 
     pub fn draw(&self, s: &str, x: f32, y: f32, size: f32, color: Color, align: Align, w: Weight) -> f32 {
-        let text = CString::new(s).unwrap_or_default();
-        let font = self.pick(w, size);
-        let width = Self::width(font, &text, size);
-        self.draw_text(font, &text, Self::align_x(x, width, align), y, size, color);
+        let mut painter = self.painter.borrow_mut();
+        let width = painter.measure(s, size, w.into());
+        painter.text(s, Self::align_x(x, width, align), y, size, w.into(), color);
         width
     }
 
-    /// The rows the glyphs of `s` cover, from the `y` it is drawn at to the
-    /// top and bottom of their ink.
-    pub fn ink(&self, s: &str, size: f32, w: Weight) -> (f32, f32) {
-        let font = self.pick(w, size);
-        let k = size / font.baseSize as f32;
-        let (mut top, mut bottom) = (f32::MAX, f32::MIN);
-        for c in s.chars().filter(|c| !c.is_whitespace()) {
-            let (g, r) = unsafe {
-                let i = ffi::GetGlyphIndex(font, c as i32) as usize;
-                (*font.glyphs.add(i), *font.recs.add(i))
-            };
-            if r.height > 0.0 {
-                top = top.min(g.offsetY as f32 * k);
-                bottom = bottom.max((g.offsetY as f32 + r.height) * k);
-            }
-        }
-        if top > bottom {
-            (0.0, size)
-        } else {
-            (top, bottom)
-        }
-    }
-
-    /// Text whose ink is centred on `cy`, for labels on buttons and bars.
     #[allow(clippy::too_many_arguments)]
     pub fn middle(&self, s: &str, x: f32, cy: f32, size: f32, color: Color, align: Align, w: Weight) -> f32 {
-        let (top, bottom) = self.ink(s, size, w);
-        self.draw(s, x, cy - (top + bottom) / 2.0, size, color, align, w)
+        let mut painter = self.painter.borrow_mut();
+        match align {
+            Align::Left => painter.text_mid(s, x, cy, size, w.into(), color),
+            Align::Center => painter.text_center(s, x, cy, size, w.into(), color),
+            Align::Right => painter.text_right(s, x, cy, size, w.into(), color),
+        }
     }
 
     pub fn text(&self, s: &str, x: f32, y: f32, size: f32, color: Color, align: Align) -> f32 {
@@ -699,12 +564,8 @@ impl Fonts {
     /// Text with a soft dark shadow, for words over the moving scene.
     pub fn shadowed(&self, s: &str, x: f32, y: f32, size: f32, color: Color, align: Align, w: Weight) -> f32 {
         let sh = Color { r: 6, g: 8, b: 22, a: (color.a as f32 * 0.55) as u8 };
-        let text = CString::new(s).unwrap_or_default();
-        let font = self.pick(w, size);
-        let width = Self::width(font, &text, size);
-        self.draw_text(font, &text, Self::align_x(x + 1.0, width, align), y + 1.5, size, sh);
-        self.draw_text(font, &text, Self::align_x(x, width, align), y, size, color);
-        width
+        self.draw(s, x + 1.0, y + 1.5, size, sh, align, w);
+        self.draw(s, x, y, size, color, align, w)
     }
 }
 
@@ -722,13 +583,5 @@ mod tests {
     #[test]
     fn the_credit_names_the_source() {
         assert_eq!(s(T::CreditUrl, Lang::Zh), "github.com/gizlet/little-prince");
-    }
-
-    #[test]
-    fn reads_baselines() {
-        for font in [INTER, GROTESK, DROID] {
-            let b = baseline(font);
-            assert!(b > 0.6 && b < 0.95, "{b}");
-        }
     }
 }

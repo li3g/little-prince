@@ -189,6 +189,7 @@ fn main() {
         }
         prof::mark("update");
         let (dest, k) = view();
+        app.fonts.begin_frame(k);
         let direct = app.gl.direct(app.fx_level);
         // Behind an open book there is nothing to draw.
         let covered = app.hud && app.book_covers();
@@ -248,6 +249,7 @@ fn main() {
         }
     }
     app.save_now();
+    drop(app);
     unsafe { ffi::CloseWindow() };
     if let Some(r) = replay {
         eprintln!("script: {} checks, {} failed", r.checks, r.failures);
@@ -333,6 +335,14 @@ fn setup_capture(app: &mut App, c: &input::Controls) {
                 _ => menu::Page::Pause,
             };
             app.menu = Some(menu::Menu::open(page, 0));
+        }
+        "dialog-long" => {
+            app.start_play(2);
+            step(app, 2.0);
+            let mut dialog = dialog::Dialog::with(world::Kind::Desert, 2, false, false);
+            dialog.line = 1;
+            dialog.shown = f32::MAX;
+            app.dialog = Some(dialog);
         }
         "starmap" | "chapter" | "turn" | "dialog" => {
             // Journey 1 on the lamplighter's planet with B612's task done for
