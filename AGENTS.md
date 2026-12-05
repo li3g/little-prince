@@ -20,7 +20,7 @@ Also keep `cargo clippy --all-targets` and `cargo fmt --check` clean, and run th
 ## Gizlet rules
 
 - `gizlet.toml` describes the app for the Store and devices, as the [format specification](https://github.com/gizlet/gizlet/blob/main/docs/gizlet-toml.md) defines. Keep `id`, the package targets, and the save layout compatible with released versions.
-- A changed `version` on `main` publishes a Store release through CI. Change it only for an agreed release.
+- Every push to `main` publishes `<version>-dev.<run number>` to the Store's dev channel. Pushing `v<version>` on a commit in `main` publishes to stable. Keep `version` plain in `gizlet.toml` and raise it in a pull request after a stable release or for an agreed release.
 - Design for the R36S: a 640×480 screen, every screen usable with the D-pad, A, and B, and keyboard equivalents on desktop. Confirm and back follow the Launcher's A/B setting in `GIZLET_SWAP_AB`.
 - Read keys and controllers through `src/input_config.rs`, which applies the desktop Launchers' mapping in `GIZLET_INPUT_CONFIG` and disables `GIZLET_SWAP_AB` when it is set. Do not add key tables of its own. Update that file and `tests/desktop-input-*.json` from gizlet/skill's `assets/desktop-input/` rather than editing the rules here.
 - Keep saves and app state under `GIZLET_SAVE_DIR`. Choose localized text from `GIZLET_LANG`: every string in `src/text.rs` has Chinese and English.
