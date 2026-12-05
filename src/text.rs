@@ -517,18 +517,76 @@ fn seed_labels() -> impl Iterator<Item = &'static str> {
 }
 
 impl Fonts {
+    fn target_dpi(zoom: f32) -> f32 {
+        // Quantize to 0.1 steps so 1024×768 (1.6×) rasterizes glyphs at exact
+        // physical pixel size instead of rounding up to 2.0× (which inflates
+        // CJK atlases to 2048×2048 on Mali-G31).
+        (zoom.max(1.0) * 10.0).round() / 10.0
+    }
+
     pub fn new(zoom: f32) -> Fonts {
         let mut painter = Painter::new(SharedFonts::new(seed_labels()), Default::default());
         painter.scale = 1.0;
-        painter.dpi = zoom.round().max(1.0);
+        painter.dpi = Self::target_dpi(zoom);
         Fonts { painter: RefCell::new(painter) }
     }
 
+    /// Pre-rasterizes the common HUD sizes at startup so the first frames on
+    /// the handheld never stall building CJK font atlases.
+    pub fn prewarm(&self) {
+        let mut painter = self.painter.borrow_mut();
+        for (size, weight) in [
+            (11.0, Weight::Text),
+            (15.0, Weight::Text),
+            (16.0, Weight::Text),
+            (17.0, Weight::Text),
+            (18.0, Weight::Text),
+            (20.0, Weight::Text),
+            (28.0, Weight::Display),
+            (40.0, Weight::Display),
+        ] {
+            let _ = painter.measure("0", size, weight.into());
+        }
+    }
+
     pub fn begin_frame(&mut self, zoom: f32) {
-        if self.painter.get_mut().dpi != zoom.round().max(1.0) {
+        let dpi = Self::target_dpi(zoom);
+        if (self.painter.get_mut().dpi - dpi).abs() > 0.01 {
             *self = Self::new(zoom);
         }
         self.painter.get_mut().begin_frame();
+    }
+
+    pub fn rect(&self, x: f32, y: f32, w: f32, h: f32, r: f32, c: Color) {
+        self.painter.borrow().rect(x, y, w, h, r, c);
+    }
+
+    pub fn outline(&self, x: f32, y: f32, w: f32, h: f32, r: f32, thick: f32, c: Color) {
+        self.painter.borrow().outline(x, y, w, h, r, thick, c);
+    }
+
+    pub fn circle(&self, cx: f32, cy: f32, r: f32, c: Color) {
+        self.painter.borrow().circle(cx, cy, r, c);
+    }
+
+    pub fn circle_gradient(&self, cx: f32, cy: f32, r: f32, inner: Color, outer: Color) {
+        self.painter.borrow().circle_gradient(cx, cy, r, inner, outer);
+    }
+
+    pub fn ring(&self, cx: f32, cy: f32, inner: f32, outer: f32, c: Color) {
+        self.painter.borrow().ring(cx, cy, inner, outer, 0.0, 360.0, c);
+    }
+
+    pub fn line(&self, x1: f32, y1: f32, x2: f32, y2: f32, thick: f32, c: Color) {
+        self.painter.borrow().line(x1, y1, x2, y2, thick, c);
+    }
+
+    pub fn triangle(&self, a: (f32, f32), b: (f32, f32), c: (f32, f32), col: Color) {
+        self.painter.borrow().triangle(a, b, c, col);
+    }
+
+    pub fn dpi_key(&self) -> u32 {
+        (self.painter.borrow().dpi * 10.0).round() as u32
     }
 
     pub fn measure(&self, s: &str, size: f32, w: Weight) -> f32 {

@@ -23,9 +23,24 @@ pub struct Sample {
 pub struct Stats {
     pub now: Sample,
     since: f32,
+    #[cfg(not(target_os = "linux"))]
     last: Option<Ticks>,
     /// Frame times in milliseconds, newest last.
     pub frames: Vec<f32>,
+    #[cfg(target_os = "linux")]
+    shared: Option<std::sync::Arc<(std::sync::Mutex<(Sample, bool)>, std::sync::Condvar)>>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Stats {
+    fn drop(&mut self) {
+        if let Some(shared) = &self.shared {
+            if let Ok(mut guard) = shared.0.lock() {
+                guard.1 = true;
+                shared.1.notify_all();
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -37,9 +52,61 @@ struct Ticks {
 
 impl Stats {
     pub fn new() -> Stats {
-        let mut s = Stats { since: f32::MAX, ..Default::default() };
-        s.update(0.0);
-        s
+        #[cfg(target_os = "linux")]
+        {
+            let initial = sample();
+            let shared = std::sync::Arc::new((std::sync::Mutex::new((initial, false)), std::sync::Condvar::new()));
+            let worker = std::sync::Arc::clone(&shared);
+            let _ = std::thread::Builder::new().name("stats".into()).spawn(move || {
+                let mut last = ticks();
+                let mut cpu = (None, None);
+                let mut wait = std::time::Duration::from_millis(100);
+                loop {
+                    {
+                        let guard = match worker.0.lock() {
+                            Ok(g) => g,
+                            Err(_) => break,
+                        };
+                        let (guard, _) = match worker.1.wait_timeout(guard, wait) {
+                            Ok(res) => res,
+                            Err(_) => break,
+                        };
+                        if guard.1 {
+                            break;
+                        }
+                    }
+                    wait = std::time::Duration::from_millis(500);
+                    let t = ticks();
+                    if let (Some(a), Some(b)) = (last, t) {
+                        let total = b.total - a.total;
+                        if total > 0.0 {
+                            cpu = (
+                                Some(((b.busy - a.busy) / total * 100.0).clamp(0.0, 100.0) as f32),
+                                Some(((b.own - a.own) / total * 100.0).clamp(0.0, 100.0) as f32),
+                            );
+                            last = t;
+                        }
+                    } else {
+                        last = t;
+                    }
+                    let mut next = sample();
+                    (next.cpu, next.cpu_self) = cpu;
+                    if let Ok(mut guard) = worker.0.lock() {
+                        if guard.1 {
+                            break;
+                        }
+                        guard.0 = next;
+                    }
+                }
+            });
+            return Stats { now: initial, since: 0.0, frames: Vec::new(), shared: Some(shared) };
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let mut s = Stats { since: f32::MAX, ..Default::default() };
+            s.update(0.0);
+            s
+        }
     }
 
     pub fn update(&mut self, dt: f32) {
@@ -49,30 +116,47 @@ impl Stats {
                 self.frames.remove(0);
             }
         }
-        self.since += dt;
-        if self.since < 0.5 {
-            return;
-        }
-        self.since = 0.0;
-        let t = ticks();
-        match (self.last, t) {
-            (Some(a), Some(b)) => {
-                let total = b.total - a.total;
-                // macOS updates its tick counters coarsely: when they have not
-                // moved yet, keep the old starting point for the next sample.
-                if total > 0.0 {
-                    self.now.cpu = Some(((b.busy - a.busy) / total * 100.0).clamp(0.0, 100.0) as f32);
-                    self.now.cpu_self = Some(((b.own - a.own) / total * 100.0).clamp(0.0, 100.0) as f32);
-                    self.last = t;
+        #[cfg(target_os = "linux")]
+        {
+            self.since += dt;
+            if self.since < 0.25 {
+                return;
+            }
+            self.since = 0.0;
+            if let Some(shared) = &self.shared {
+                if let Ok(guard) = shared.0.try_lock() {
+                    self.now = guard.0;
                 }
             }
-            _ => self.last = t,
+            return;
         }
-        let cpu = (self.now.cpu, self.now.cpu_self);
-        let frames = std::mem::take(&mut self.frames);
-        self.now = sample();
-        (self.now.cpu, self.now.cpu_self) = cpu;
-        self.frames = frames;
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.since += dt;
+            if self.since < 0.5 {
+                return;
+            }
+            self.since = 0.0;
+            let t = ticks();
+            match (self.last, t) {
+                (Some(a), Some(b)) => {
+                    let total = b.total - a.total;
+                    // macOS updates its tick counters coarsely: when they have not
+                    // moved yet, keep the old starting point for the next sample.
+                    if total > 0.0 {
+                        self.now.cpu = Some(((b.busy - a.busy) / total * 100.0).clamp(0.0, 100.0) as f32);
+                        self.now.cpu_self = Some(((b.own - a.own) / total * 100.0).clamp(0.0, 100.0) as f32);
+                        self.last = t;
+                    }
+                }
+                _ => self.last = t,
+            }
+            let cpu = (self.now.cpu, self.now.cpu_self);
+            let frames = std::mem::take(&mut self.frames);
+            self.now = sample();
+            (self.now.cpu, self.now.cpu_self) = cpu;
+            self.frames = frames;
+        }
     }
 
     pub fn frame_ms(&self) -> f32 {

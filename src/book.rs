@@ -25,7 +25,7 @@ const INK: Color = rgb(0x2B3566);
 const FADED: Color = rgb(0x7D7F9C);
 const GOLD: Color = rgb(0xC8962E);
 const LIGHT_GOLD: Color = rgb(0xE9C66C);
-const NIGHT: Color = rgb(0x0E1434);
+pub const NIGHT: Color = rgb(0x0E1434);
 const PAPER: Color = rgb(0xF4E8C8);
 const CLOTH: Color = rgb(0x24326E);
 const RED: Color = rgb(0xB8473C);
@@ -162,14 +162,30 @@ fn wanted(app: &App) -> Vec<Want> {
     }
 }
 
+struct TileSlot {
+    rt: RenderTexture2D,
+    want: Option<Want>,
+    at: f32,
+}
+
 struct Res {
     leaf: Texture2D,
     chart: Texture2D,
-    tiles: Vec<RenderTexture2D>,
+    tiles: Vec<TileSlot>,
+    next_tile: usize,
 }
 
 thread_local! {
     static RES: RefCell<Option<Res>> = const { RefCell::new(None) };
+}
+
+/// Pre-generates the aged-paper textures at startup so opening the title or
+/// star chart does not stall Frame 1 with CPU FBM generation.
+pub fn warm() {
+    RES.with(|r| {
+        let mut r = r.borrow_mut();
+        r.get_or_insert_with(|| Res { leaf: leaf_texture(), chart: chart_texture(), tiles: Vec::new(), next_tile: 0 });
+    });
 }
 
 /// Draws this frame's planets into their textures; call outside any drawing
@@ -179,18 +195,44 @@ pub fn prepare(app: &App, k: f32) {
     if wants.is_empty() {
         return;
     }
+    let lod = crate::gl::handheld_lod();
     RES.with(|r| {
         let mut r = r.borrow_mut();
-        let res = r.get_or_insert_with(|| Res { leaf: leaf_texture(), chart: chart_texture(), tiles: Vec::new() });
-        for (i, w) in wants.iter().enumerate() {
-            let px = (w.size * k * 2.0).round() as i32;
-            if res.tiles.get(i).is_some_and(|t| t.texture.width != px) {
-                unsafe { ffi::UnloadRenderTexture(res.tiles[i]) };
-                res.tiles[i] = target(px);
-            } else if res.tiles.len() <= i {
-                res.tiles.push(target(px));
+        let res = r.get_or_insert_with(|| Res {
+            leaf: leaf_texture(),
+            chart: chart_texture(),
+            tiles: Vec::new(),
+            next_tile: 0,
+        });
+        let mut refreshed_spin = false;
+        let n = wants.len();
+        for offset in 0..n {
+            let i = (res.next_tile + offset) % n;
+            let w = wants[i];
+            let px =
+                if lod { (w.size * k).round().clamp(48.0, 224.0) as i32 } else { (w.size * k * 2.0).round() as i32 };
+            while res.tiles.len() <= i {
+                res.tiles.push(TileSlot { rt: target(px), want: None, at: -1.0 });
             }
-            draw_planet(app, res.tiles[i], *w);
+            if res.tiles[i].rt.texture.width != px {
+                unsafe { ffi::UnloadRenderTexture(res.tiles[i].rt) };
+                res.tiles[i] = TileSlot { rt: target(px), want: None, at: -1.0 };
+            }
+            let slot = &mut res.tiles[i];
+            let changed = slot.want != Some(w) || slot.at < 0.0;
+            // Planets turn at 0.2 rad/s (~11.5 deg/s); on the handheld, 15 Hz
+            // is < 1 pixel per step at the equator and keeps multi-planet pages
+            // to at most one offscreen 3D render per frame.
+            let spin_due = !lod || (!refreshed_spin && app.clock - slot.at >= 1.0 / 15.0);
+            if changed || spin_due {
+                draw_planet(app, slot.rt, w);
+                slot.want = Some(w);
+                slot.at = app.clock;
+                if !changed {
+                    refreshed_spin = true;
+                    res.next_tile = (i + 1) % n;
+                }
+            }
         }
     });
 }
@@ -239,11 +281,14 @@ fn draw_planet(app: &App, rt: RenderTexture2D, w: Want) {
         ffi::BeginTextureMode(rt);
         ffi::ClearBackground(Color { r: 0, g: 0, b: 0, a: 0 });
         ffi::BeginMode3D(camera);
+        ffi::rlDrawRenderBatchActive();
+        ffi::rlDisableColorBlend();
     }
-    app.gl.light(&light, app.clock);
+    app.gl.light_lit(&light);
     app.gl.draw(mesh, m, WHITE, 0.0);
     unsafe {
         ffi::rlDrawRenderBatchActive();
+        ffi::rlEnableColorBlend();
         ffi::EndMode3D();
         ffi::EndTextureMode();
     }
@@ -271,46 +316,37 @@ fn tile(rt: RenderTexture2D, x: f32, y: f32, size: f32, a: f32) {
     }
 }
 
-/// A triangle in either winding.
-fn tri(a: Vector2, b: Vector2, c: Vector2, col: Color) {
-    let cross = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
-    unsafe {
-        if cross < 0.0 {
-            ffi::DrawTriangle(a, b, c, col);
-        } else {
-            ffi::DrawTriangle(a, c, b, col);
-        }
-    }
+/// A triangle in either winding, batched through the shared shape atlas.
+fn tri(f: &Fonts, a: (f32, f32), b: (f32, f32), c: (f32, f32), col: Color) {
+    f.triangle(a, b, c, col);
 }
 
 /// A four-pointed twinkle.
-fn sparkle(x: f32, y: f32, r: f32, col: Color) {
+fn sparkle(f: &Fonts, x: f32, y: f32, r: f32, col: Color) {
     let w = r * 0.22;
     for (dx, dy) in [(0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)] {
-        tri(v2(x + dx * r, y + dy * r), v2(x - dy * w, y + dx * w), v2(x + dy * w, y - dx * w), col);
+        tri(f, (x + dx * r, y + dy * r), (x - dy * w, y + dx * w), (x + dy * w, y - dx * w), col);
     }
 }
 
 /// A five-pointed star.
-fn star(x: f32, y: f32, r: f32, col: Color) {
+fn star(f: &Fonts, x: f32, y: f32, r: f32, col: Color) {
     let p = |k: f32, rr: f32| {
         let a = -PI / 2.0 + k * PI / 5.0;
-        v2(x + a.cos() * rr, y + a.sin() * rr)
+        (x + a.cos() * rr, y + a.sin() * rr)
     };
     for i in 0..5 {
         let k = i as f32 * 2.0;
-        tri(v2(x, y), p(k, r), p(k + 1.0, r * 0.45), col);
-        tri(v2(x, y), p(k - 1.0, r * 0.45), p(k, r), col);
+        tri(f, (x, y), p(k, r), p(k + 1.0, r * 0.45), col);
+        tri(f, (x, y), p(k - 1.0, r * 0.45), p(k, r), col);
     }
 }
 
 /// A gold rule with a twinkle in the middle.
-fn divider(x: f32, y: f32, a: f32) {
-    unsafe {
-        ffi::DrawLineEx(v2(x - 70.0, y), v2(x - 12.0, y), 1.0, rgba(GOLD, 0.6 * a));
-        ffi::DrawLineEx(v2(x + 12.0, y), v2(x + 70.0, y), 1.0, rgba(GOLD, 0.6 * a));
-    }
-    sparkle(x, y, 6.0, rgba(GOLD, a));
+fn divider(f: &Fonts, x: f32, y: f32, a: f32) {
+    f.line(x - 70.0, y, x - 12.0, y, 1.0, rgba(GOLD, 0.6 * a));
+    f.line(x + 12.0, y, x + 70.0, y, 1.0, rgba(GOLD, 0.6 * a));
+    sparkle(f, x, y, 6.0, rgba(GOLD, a));
 }
 
 /// A text size no larger than `size` at which `text` fits in `width`.
@@ -335,7 +371,7 @@ fn heading(f: &Fonts, l: Lang, x: f32, y: f32, title: T, sub: (&str, Color), wid
     let t = s(title, l);
     let size = fit(f, t, 28.0, width, Weight::Display);
     f.draw(t, x, y + 16.0 + (28.0 - size) * 0.5, size, rgba(INK, a), Align::Center, Weight::Display);
-    divider(x, y + 58.0, a);
+    divider(f, x, y + 58.0, a);
     let size = fit(f, sub.0, 15.0, width, Weight::Text);
     f.text(sub.0, x, y + 66.0, size, rgba(sub.1, a), Align::Center);
 }
@@ -354,7 +390,7 @@ fn para(f: &Fonts, text: &str, x: f32, y: f32, size: f32, width: f32, col: Color
 /// A button's label on a gold pill.
 fn pill(f: &Fonts, text: &str, x: f32, y: f32, a: f32) {
     let w = f.measure(text, 18.0, Weight::Text) + 40.0;
-    rrect(x - w / 2.0, y, w, 34.0, 17.0, rgba(GOLD, a));
+    rrect(f, x - w / 2.0, y, w, 34.0, 17.0, rgba(GOLD, a));
     f.middle(text, x, y + 17.0, 18.0, rgba(rgb(0xFFFDF6), a), Align::Center, Weight::Text);
 }
 
@@ -372,12 +408,16 @@ pub fn draw(app: &App) {
         return;
     }
     let st = app.book.view(Some((page, row)), app.fx_level > 0);
+    let f = &app.fonts;
     RES.with(|r| {
         let r = r.borrow();
         let Some(res) = r.as_ref() else { return };
         let bg = smooth(st.open * 1.6);
-        unsafe { ffi::DrawRectangle(0, 0, 640, 480, rgba(NIGHT, bg)) };
-        night(app.clock, bg);
+        let covered = app.book_covers();
+        if !covered {
+            unsafe { ffi::DrawRectangle(0, 0, 640, 480, rgba(NIGHT, bg)) };
+        }
+        night(f, app.clock, bg, covered);
         let e = 1.0 - (1.0 - st.open).powi(3);
         let sc = 0.55 + 0.45 * e;
         let a = smooth((st.open - 0.25) / 0.75);
@@ -388,7 +428,7 @@ pub fn draw(app: &App) {
             ffi::rlTranslatef(-320.0, -240.0, 0.0);
         }
         let (x, y, w, h) = SPREAD;
-        rrect(x + 6.0, y + 9.0, w, h, 10.0, rgba(rgb(0x000000), 0.35 * smooth(st.open)));
+        rrect(f, x + 6.0, y + 9.0, w, h, 10.0, rgba(rgb(0x000000), 0.35 * smooth(st.open)));
         let paper = rgba(WHITE, smooth(st.open * 2.0));
         if page == Page::StarMap {
             texture(res.chart, Rectangle { x, y, width: w, height: h }, false, paper);
@@ -417,17 +457,21 @@ fn texture(t: Texture2D, dest: Rectangle, flip: bool, tint: Color) {
 }
 
 /// Stars round the book.
-fn night(t: f32, a: f32) {
+fn night(f: &Fonts, t: f32, a: f32, covered: bool) {
     let mut rng = Rng::new(5);
     for _ in 0..110 {
         let (x, y) = (rng.range(0.0, 640.0), rng.range(0.0, 480.0));
         let (size, phase) = (rng.range(0.5, 1.5), rng.range(0.0, 6.3));
+        // Skip stars completely hidden behind the opaque paper spread once open.
+        if covered && (28.0..612.0).contains(&x) && (30.0..450.0).contains(&y) {
+            continue;
+        }
         let tw = 0.35 + 0.65 * (0.5 + 0.5 * (t * 1.7 + phase).sin());
-        unsafe { ffi::DrawCircleV(v2(x, y), size, rgba(rgb(0xDDE4FF), a * tw)) };
+        f.circle(x, y, size, rgba(rgb(0xDDE4FF), a * tw));
     }
     for (i, (x, y)) in [(9.0, 70.0), (631.0, 120.0), (10.0, 400.0), (630.0, 444.0), (600.0, 10.0)].iter().enumerate() {
         let r = 5.0 + 1.5 * (t * 1.3 + i as f32).sin();
-        sparkle(*x, *y, r, rgba(LIGHT_GOLD, a));
+        sparkle(f, *x, *y, r, rgba(LIGHT_GOLD, a));
     }
 }
 
@@ -468,14 +512,14 @@ fn turning(leaf: Texture2D, p: f32, dir: f32) {
 }
 
 /// A bookmark ribbon hanging from `y`, `len` long.
-fn ribbon(x: f32, y: f32, len: f32, col: Color) {
-    unsafe { ffi::DrawRectangleRec(Rectangle { x: x - 5.0, y, width: 10.0, height: len }, col) };
+fn ribbon(f: &Fonts, x: f32, y: f32, len: f32, col: Color) {
+    f.rect(x - 5.0, y, 10.0, len, 0.0, col);
     let b = y + len;
-    tri(v2(x - 5.0, b), v2(x + 5.0, b), v2(x - 5.0, b + 7.0), col);
-    tri(v2(x + 5.0, b), v2(x + 5.0, b + 7.0), v2(x, b), col);
+    tri(f, (x - 5.0, b), (x + 5.0, b), (x - 5.0, b + 7.0), col);
+    tri(f, (x + 5.0, b), (x + 5.0, b + 7.0), (x, b), col);
 }
 
-fn journeys(app: &App, sel: usize, a: f32, tiles: &[RenderTexture2D], confirm: bool) {
+fn journeys(app: &App, sel: usize, a: f32, tiles: &[TileSlot], confirm: bool) {
     let f = &app.fonts;
     let l = app.lang;
     heading(f, l, LEFT, 36.0, T::BookTitle, (s(T::BookSub, l), FADED), 262.0, a);
@@ -483,9 +527,9 @@ fn journeys(app: &App, sel: usize, a: f32, tiles: &[RenderTexture2D], confirm: b
         let y = 140.0 + i as f32 * 88.0;
         let chosen = i == sel;
         if chosen {
-            rrect(42.0, y - 10.0, 264.0, 78.0, 8.0, rgba(GOLD, 0.18 * a));
+            rrect(f, 42.0, y - 10.0, 264.0, 78.0, 8.0, rgba(GOLD, 0.18 * a));
         }
-        ribbon(56.0, y - 10.0, if chosen { 52.0 } else { 38.0 }, rgba(RIBBONS[i], a));
+        ribbon(f, 56.0, y - 10.0, if chosen { 52.0 } else { 38.0 }, rgba(RIBBONS[i], a));
         let head = format!("{} {}", s(T::Journey, l), i + 1);
         f.text(&head, 74.0, y - 5.0, 20.0, rgba(INK, a), Align::Left);
         let (one, two) = match slot {
@@ -507,12 +551,12 @@ fn journeys(app: &App, sel: usize, a: f32, tiles: &[RenderTexture2D], confirm: b
     match &app.journeys[sel] {
         Slot::Journey(j) => {
             if let Some(t) = tiles.first() {
-                tile(*t, rx, 156.0, 170.0, a);
+                tile(t.rt, rx, 156.0, 170.0, a);
             }
             f.text(s(PLANETS[j.planet], l), rx, 248.0, 20.0, rgba(INK, a), Align::Center);
             for (i, done) in j.done.iter().enumerate() {
                 let col = if *done { rgba(GOLD, a) } else { rgba(FADED, 0.3 * a) };
-                star(rx - 36.0 + i as f32 * 36.0, 294.0, 11.0, col);
+                star(f, rx - 36.0 + i as f32 * 36.0, 294.0, 11.0, col);
             }
             let visited = j.visited.iter().filter(|v| **v).count();
             let line = format!("{} {}", s(T::PlayTime, l), clock(j.stats.time));
@@ -523,7 +567,7 @@ fn journeys(app: &App, sel: usize, a: f32, tiles: &[RenderTexture2D], confirm: b
         }
         Slot::Empty => {
             if let Some(t) = tiles.first() {
-                tile(*t, rx, 156.0, 170.0, 0.9 * a);
+                tile(t.rt, rx, 156.0, 170.0, 0.9 * a);
             }
             f.text(s(T::NewJourney, l), rx, 248.0, 20.0, rgba(INK, a), Align::Center);
             para(f, s(T::Story1, l), rx, 284.0, 16.0, 256.0, rgba(FADED, a));
@@ -556,37 +600,37 @@ fn status(app: &App, p: usize) -> T {
 }
 
 /// A dotted arc between two planets on the chart.
-fn route(from: (f32, f32), to: (f32, f32), col: Color) {
+fn route(f: &Fonts, from: (f32, f32), to: (f32, f32), col: Color) {
     let ctl = ((from.0 + to.0) / 2.0, (from.1 + to.1) / 2.0 + 64.0);
     let mut t = 0.3;
     while t <= 0.71 {
         let u = 1.0 - t;
         let x = u * u * from.0 + 2.0 * u * t * ctl.0 + t * t * to.0;
         let y = u * u * from.1 + 2.0 * u * t * ctl.1 + t * t * to.1;
-        unsafe { ffi::DrawCircleV(v2(x, y), 1.6, col) };
+        f.circle(x, y, 1.6, col);
         t += 0.028;
     }
 }
 
-fn chart(app: &App, sel: usize, a: f32, tiles: &[RenderTexture2D]) {
+fn chart(app: &App, sel: usize, a: f32, tiles: &[TileSlot]) {
     let f = &app.fonts;
     let l = app.lang;
     heading(f, l, 320.0, 36.0, T::StarMap, (s(T::ChartSub, l), FADED), 420.0, a);
     for i in 0..2 {
         let open = app.route_open(i + 1);
-        route(CHART[i], CHART[i + 1], rgba(INK, a * if open { 0.55 } else { 0.16 }));
+        route(f, CHART[i], CHART[i + 1], rgba(INK, a * if open { 0.55 } else { 0.16 }));
     }
     for (p, &(x, y0)) in CHART.iter().enumerate() {
         let chosen = p == sel;
         let y = if chosen { y0 + (app.clock * 2.2).sin() * 3.0 } else { y0 };
         if p == app.cur {
-            unsafe { ffi::DrawRing(v2(x, y), 62.0, 64.0, 0.0, 360.0, 48, rgba(GOLD, 0.8 * a)) };
+            f.ring(x, y, 62.0, 64.0, rgba(GOLD, 0.8 * a));
         }
         if let Some(t) = tiles.get(p) {
-            tile(*t, x, y, CHART_TILE, a);
+            tile(t.rt, x, y, CHART_TILE, a);
         }
         if chosen {
-            sparkle(x + 50.0, y - 50.0, 8.0 + 2.0 * (app.clock * 3.0).sin(), rgba(GOLD, a));
+            sparkle(f, x + 50.0, y - 50.0, 8.0 + 2.0 * (app.clock * 3.0).sin(), rgba(GOLD, a));
         }
         let name = s(PLANETS[p], l);
         let size = fit(f, name, 17.0, 166.0, Weight::Text);
@@ -604,16 +648,16 @@ fn chart(app: &App, sel: usize, a: f32, tiles: &[RenderTexture2D]) {
 
 /// A planet's chapter: on the left its picture and story, on the right its
 /// task, how far it has come and where the birds can go.
-fn chapter(app: &App, p: usize, a: f32, tiles: &[RenderTexture2D]) {
+fn chapter(app: &App, p: usize, a: f32, tiles: &[TileSlot]) {
     let f = &app.fonts;
     let l = app.lang;
     let (lx, ly) = (LEFT, 156.0);
     f.text(s(CHAPTERS[p], l), lx, 36.0, 16.0, rgba(FADED, a), Align::Center);
     if p == app.cur {
-        unsafe { ffi::DrawRing(v2(lx, ly), 86.0, 88.0, 0.0, 360.0, 64, rgba(GOLD, 0.8 * a)) };
+        f.ring(lx, ly, 86.0, 88.0, rgba(GOLD, 0.8 * a));
     }
     if let Some(t) = tiles.first() {
-        tile(*t, lx, ly, CHAPTER_TILE, a);
+        tile(t.rt, lx, ly, CHAPTER_TILE, a);
     }
     if p == app.cur {
         f.text(s(T::Here, l), lx, 254.0, 16.0, rgba(GOLD, a), Align::Center);
@@ -625,12 +669,12 @@ fn chapter(app: &App, p: usize, a: f32, tiles: &[RenderTexture2D]) {
     let name = s(PLANETS[p], l);
     let size = fit(f, name, 28.0, 262.0, Weight::Display);
     f.draw(name, rx, 40.0 + (28.0 - size) * 0.5, size, rgba(INK, a), Align::Center, Weight::Display);
-    divider(rx, 84.0, a);
+    divider(f, rx, 84.0, a);
     f.text(s(T::Task, l), rx, 98.0, 16.0, rgba(FADED, a), Align::Center);
     let mut y = 124.0;
     y += para(f, s(TASKS[p], l), rx, y, 18.0, 262.0, rgba(INK, a)) + 6.0;
     if app.journey.done[p] {
-        star(rx - f.measure(s(T::TaskDone, l), 18.0, Weight::Text) / 2.0 - 14.0, y + 10.0, 9.0, rgba(GOLD, a));
+        star(f, rx - f.measure(s(T::TaskDone, l), 18.0, Weight::Text) / 2.0 - 14.0, y + 10.0, 9.0, rgba(GOLD, a));
         f.text(s(T::TaskDone, l), rx, y, 18.0, rgba(GOLD, a), Align::Center);
     } else if app.journey.visited[p] {
         let line = crate::hud::progress(&app.worlds[p], l);
@@ -652,7 +696,7 @@ fn chapter(app: &App, p: usize, a: f32, tiles: &[RenderTexture2D]) {
 
 /// The journal: on the left the three planets as the prince left them, on
 /// the right the achievements, earned in gold and the rest as hints.
-fn journal(app: &App, a: f32, tiles: &[RenderTexture2D]) {
+fn journal(app: &App, a: f32, tiles: &[TileSlot]) {
     let f = &app.fonts;
     let l = app.lang;
     let j = &app.journey;
@@ -662,7 +706,7 @@ fn journal(app: &App, a: f32, tiles: &[RenderTexture2D]) {
     for p in 0..3 {
         let y = 126.0 + p as f32 * 94.0;
         if let Some(t) = tiles.get(p) {
-            tile(*t, 66.0, y + 30.0, JOURNAL_TILE, a);
+            tile(t.rt, 66.0, y + 30.0, JOURNAL_TILE, a);
         }
         let name = s(PLANETS[p], l);
         let size = fit(f, name, 17.0, 206.0, Weight::Text);
@@ -680,12 +724,12 @@ fn journal(app: &App, a: f32, tiles: &[RenderTexture2D]) {
     }
     let title = format!("{} {}/{}", s(T::Achievements, l), j.achievements.count_ones(), achieve::ALL.len());
     f.text(&title, RIGHT, 40.0, 22.0, rgba(INK, a), Align::Center);
-    divider(RIGHT, 76.0, a);
+    divider(f, RIGHT, 76.0, a);
     for (i, ach) in achieve::ALL.iter().enumerate() {
         let y = 90.0 + i as f32 * 27.0;
         let earned = j.achievements & 1 << i != 0;
         let star_col = if earned { rgba(GOLD, a) } else { rgba(FADED, 0.35 * a) };
-        star(346.0, y + 9.0, 8.0, star_col);
+        star(f, 346.0, y + 9.0, 8.0, star_col);
         let (text, size, col) = if earned { (s(ach.name, l), 17.0, INK) } else { (s(ach.hint, l), 15.0, FADED) };
         let size = fit(f, text, size, 250.0, Weight::Text);
         f.text(text, 360.0, y + (17.0 - size) * 0.5, size, rgba(col, a), Align::Left);
@@ -702,34 +746,28 @@ pub fn cover(app: &App, a: f32) {
     let sx = ang.cos();
     let (cx, cy) = (320.0, 164.0 + (t * 1.1).sin() * 4.0);
     let (w, h) = (232.0, 290.0);
-    unsafe {
-        ffi::DrawCircleGradient(v2(cx, cy), 210.0, rgba(rgb(0x8FA6FF), 0.16 * a), rgba(rgb(0x8FA6FF), 0.0));
-    }
+    f.circle_gradient(cx, cy, 198.0, rgba(rgb(0x8FA6FF), 0.16 * a), rgba(rgb(0x8FA6FF), 0.0));
     // The pages' edges show on the side turned away.
     let th = 16.0 * ang.sin();
     let side = cx + w / 2.0 * sx * th.signum();
     let (bx, bw) = if th > 0.0 { (side - 2.0, th + 2.0) } else { (side + th, -th + 2.0) };
+    f.rect(bx, cy - h / 2.0 + 5.0, bw, h - 10.0, 0.0, rgba(PAPER, a));
+    for k in 1..6 {
+        let y = cy - h / 2.0 + 5.0 + k as f32 * (h - 10.0) / 6.0;
+        f.line(bx, y, bx + bw, y, 0.6, rgba(rgb(0xB9A57E), 0.6 * a));
+    }
     unsafe {
-        ffi::DrawRectangleRec(Rectangle { x: bx, y: cy - h / 2.0 + 5.0, width: bw, height: h - 10.0 }, rgba(PAPER, a));
-        for k in 1..6 {
-            let y = cy - h / 2.0 + 5.0 + k as f32 * (h - 10.0) / 6.0;
-            ffi::DrawLineEx(v2(bx, y), v2(bx + bw, y), 0.6, rgba(rgb(0xB9A57E), 0.6 * a));
-        }
         ffi::rlPushMatrix();
         ffi::rlTranslatef(cx, cy, 0.0);
         ffi::rlScalef(sx, 1.0, 1.0);
     }
     let (x0, y0) = (-w / 2.0, -h / 2.0);
-    rrect(x0, y0, w, h, 8.0, rgba(CLOTH, a));
-    rrect(x0, y0, 16.0, h, 6.0, rgba(rgb(0x1A2556), a));
-    unsafe {
-        ffi::DrawCircleGradient(v2(10.0, -30.0), 150.0, rgba(rgb(0x3A4C96), 0.7 * a), rgba(CLOTH, 0.0));
-        let frame = Rectangle { x: x0 + 24.0, y: y0 + 12.0, width: w - 36.0, height: h - 24.0 };
-        ffi::DrawRectangleLinesEx(frame, 1.5, rgba(LIGHT_GOLD, 0.85 * a));
-        let inner =
-            Rectangle { x: frame.x + 5.0, y: frame.y + 5.0, width: frame.width - 10.0, height: frame.height - 10.0 };
-        ffi::DrawRectangleLinesEx(inner, 0.8, rgba(LIGHT_GOLD, 0.5 * a));
-    }
+    rrect(f, x0, y0, w, h, 8.0, rgba(CLOTH, a));
+    rrect(f, x0, y0, 16.0, h, 6.0, rgba(rgb(0x1A2556), a));
+    f.circle_gradient(10.0, -30.0, 150.0, rgba(rgb(0x3A4C96), 0.7 * a), rgba(CLOTH, 0.0));
+    let (fx, fy, fw, fh) = (x0 + 24.0, y0 + 12.0, w - 36.0, h - 24.0);
+    f.outline(fx, fy, fw, fh, 0.0, 1.5, rgba(LIGHT_GOLD, 0.85 * a));
+    f.outline(fx + 5.0, fy + 5.0, fw - 10.0, fh - 10.0, 0.0, 0.8, rgba(LIGHT_GOLD, 0.5 * a));
     let mid = 6.0;
     f.text(&spaced(s(T::TitleFr, l)), mid, y0 + 28.0, 11.0, rgba(LIGHT_GOLD, 0.8 * a), Align::Center);
     let title = s(T::Title, l);
@@ -740,15 +778,15 @@ pub fn cover(app: &App, a: f32) {
     f.text(other, mid, y0 + 96.0, 16.0, rgba(LIGHT_GOLD, 0.85 * a), Align::Center);
     RES.with(|r| {
         if let Some(t) = r.borrow().as_ref().and_then(|r| r.tiles.first()) {
-            unsafe { ffi::DrawRing(v2(mid, 52.0), 62.0, 63.5, 0.0, 360.0, 48, rgba(LIGHT_GOLD, 0.7 * a)) };
-            tile(*t, mid, 52.0, 128.0, a);
+            f.ring(mid, 52.0, 62.0, 63.5, rgba(LIGHT_GOLD, 0.7 * a));
+            tile(t.rt, mid, 52.0, 128.0, a);
         }
     });
     for (i, (x, y, r)) in
         [(-70.0, -10.0, 6.0), (78.0, 20.0, 5.0), (-62.0, 110.0, 4.0), (70.0, 118.0, 7.0)].iter().enumerate()
     {
         let tw = 0.6 + 0.4 * (t * 2.0 + i as f32 * 1.7).sin();
-        sparkle(*x, *y, *r, rgba(LIGHT_GOLD, a * tw));
+        sparkle(f, *x, *y, *r, rgba(LIGHT_GOLD, a * tw));
     }
     unsafe { ffi::rlPopMatrix() };
 }

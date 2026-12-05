@@ -232,9 +232,16 @@ impl App {
         player.teleport(w.spawn, any_perp(w.spawn), w.surface(w.spawn), 0.0);
         let cam_fwd = player.face;
         let p = player.feet();
-        let gl = Gl::new(std::env::var("LITTLEPRINCE_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0));
+        let default_scale = if gl::handheld_lod() && zoom > 1.05 { 0.70 } else { 1.0 };
+        let gl =
+            Gl::new(std::env::var("LITTLEPRINCE_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(default_scale));
         let kit = Kit::new();
         gl.set_rig(kit.rigs.clone());
+        let fonts = Fonts::new(zoom);
+        if gl::handheld_lod() {
+            fonts.prewarm();
+            book::warm();
+        }
         App {
             gl,
             kit,
@@ -243,7 +250,7 @@ impl App {
             worlds,
             fx: Fx::new(),
             snd,
-            fonts: Fonts::new(zoom),
+            fonts,
             stats: Stats::new(),
             mode: Mode::Title,
             mode_t: 0.0,
@@ -954,6 +961,9 @@ impl App {
             Kind::B612 => return,
         };
         let (Some(a), Some(m)) = (actor, model) else { return };
+        if (a.frame.o - self.cam.pos).len() >= 18.0 {
+            return;
+        }
         m.drawn = h;
         let busy = if a.busy { 1.0 } else { 0.0 };
         m.update(dt, &Motion { speed: a.speed, grounded: true, flying: false, cheer: busy });
@@ -1349,7 +1359,15 @@ impl App {
             }
         }
         // The title looks at the planet from afar, with nothing else to draw.
-        let detail = if self.mode == Mode::Title { 1.6 } else { 1.0 };
+        let detail = if self.mode == Mode::Title {
+            if gl::handheld_lod() {
+                1.4
+            } else {
+                1.6
+            }
+        } else {
+            1.0
+        };
         w.draw(g, &self.kit, t, self.cam.pos, fwd, detail);
         crate::prof::mark("world-queue");
         match &self.hero {
@@ -1421,18 +1439,26 @@ impl App {
         crate::prof::mark("glow");
     }
 
-    /// Puts the scene on the screen with the post-processing chain.
-    pub fn present(&self, dest: Rectangle) {
+    fn post_params(&self) -> Post {
         let warp = self.warp_amount();
-        let post = Post {
+        Post {
             level: self.fx_level,
             bloom: 0.4,
             threshold: 0.9,
             aberr: warp * 0.4,
             warp: warp * 0.8,
             flash: self.fx.flash,
-        };
-        self.gl.present(&post, dest);
+        }
+    }
+
+    /// Runs offscreen post-processing (bloom) before `BeginDrawing`.
+    pub fn prepare_post(&self) {
+        self.gl.prepare_post(&self.post_params());
+    }
+
+    /// Puts the scene on the screen with the post-processing chain.
+    pub fn present(&self, dest: Rectangle) {
+        self.gl.present(&self.post_params(), dest);
     }
 }
 

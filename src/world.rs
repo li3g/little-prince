@@ -935,6 +935,7 @@ pub struct World {
     pub spawn: V3,
     tiles: Vec<Tile>,
     groups: Vec<Group>,
+    super_groups: Vec<Group>,
     clouds: Vec<(V3, V3, f32, f32)>,
     butterflies: Vec<(V3, f32, Color)>,
     volcanoes: Vec<Volcano>,
@@ -1032,9 +1033,11 @@ impl World {
             ),
         };
         let spawn = V3::Y;
+        let lod = gl::handheld_lod();
+        let (ground_subdiv, coarse_subdiv) = if lod { (5, 3) } else { (mesh::GROUND_SUBDIV, mesh::COARSE_SUBDIV) };
         let r = move |n: V3| ground_r(kind, n);
-        let ground = mesh::planet(mesh::GROUND_SUBDIV, &r, &|n, h| ground_colour(kind, n, h));
-        let coarse_ground = mesh::planet(mesh::COARSE_SUBDIV, &r, &|n, h| ground_colour(kind, n, h));
+        let ground = mesh::planet(ground_subdiv, &r, &|n, h| ground_colour(kind, n, h));
+        let coarse_ground = mesh::planet(coarse_subdiv, &r, &|n, h| ground_colour(kind, n, h));
         let mut grass;
         let mut stars: Vec<Star> = (0..360)
             .map(|_| Star { d: rng.dir(), size: rng.range(0.12, 0.42), phase: rng.range(0.0, TAU), col: rgb(0xE8EEFF) })
@@ -1055,6 +1058,7 @@ impl World {
             spawn,
             tiles: Vec::new(),
             groups: Vec::new(),
+            super_groups: Vec::new(),
             clouds: Vec::new(),
             butterflies: Vec::new(),
             volcanoes: Vec::new(),
@@ -1244,9 +1248,14 @@ impl World {
                     let col = flowers[(rng.next() % flowers.len() as u64) as usize];
                     let t1 = any_perp(c);
                     let t2 = c.cross(t1);
-                    for _ in 0..(2 + rng.next() % 5) {
+                    let n_flowers = 2 + rng.next() % 5;
+                    for fi in 0..n_flowers {
                         let n = (c + t1 * rng.range(-spread, spread) + t2 * rng.range(-spread, spread)).norm();
-                        let into = if solid::outside(&solids, n, 0.03) { &mut decor } else { &mut hidden };
+                        let into = if (!lod || fi % 2 == 0) && solid::outside(&solids, n, 0.03) {
+                            &mut decor
+                        } else {
+                            &mut hidden
+                        };
                         flower(into, n, r(n), col, &mut rng);
                     }
                 }
@@ -1261,7 +1270,7 @@ impl World {
                 };
                 grass = mesh::grass(
                     &mut rng,
-                    30000,
+                    if lod { 10000 } else { 30000 },
                     r,
                     &keep,
                     (0.09, 0.21),
@@ -1329,14 +1338,18 @@ impl World {
                     if taken.iter().all(|t| t.dot(n) < gap) && hash01(n * 3.0) < 0.5 {
                         placed += 1;
                         let c = [rgb(0xFFFFFF), rgb(0xFFB8C8), rgb(0xFFE27A)][(rng.next() % 3) as usize];
-                        let into = if solid::outside(&solids, n, 0.03) { &mut decor } else { &mut hidden };
+                        let into = if (!lod || placed % 2 == 0) && solid::outside(&solids, n, 0.03) {
+                            &mut decor
+                        } else {
+                            &mut hidden
+                        };
                         flower(into, n, r(n), c, &mut rng);
                     }
                 }
                 let bare = taken.clone();
                 grass = mesh::grass(
                     &mut rng,
-                    9000,
+                    if lod { 4500 } else { 9000 },
                     &r,
                     &|d| {
                         bare.iter().all(|t| t.dot(d) < gap) && hash01(d * 3.0) < 0.5 && solid::outside(&solids, d, 0.04)
@@ -1487,7 +1500,7 @@ impl World {
                 };
                 grass = mesh::grass_in(
                     &mut rng,
-                    3500,
+                    if lod { 1150 } else { 3500 },
                     (wheat, ang(1.6)),
                     &r,
                     &field,
@@ -1504,7 +1517,7 @@ impl World {
                 };
                 grass.append(&mesh::grass(
                     &mut rng,
-                    2400,
+                    if lod { 1200 } else { 2400 },
                     &r,
                     &tufts,
                     (0.06, 0.14),
@@ -1527,7 +1540,7 @@ impl World {
         let mut mini = coarse_ground.clone();
         mini.append(&lo);
         // The book shows a planet at most about 160 pixels across.
-        let mini = mini.clustered(rad * 0.025);
+        let mini = mini.clustered(rad * if lod { 0.055 } else { 0.025 });
         if std::env::var("LITTLEPRINCE_PROFILE").is_ok() {
             eprintln!("prof: {kind:?} in miniature: {} triangles", mini.tris());
         }
@@ -1536,13 +1549,15 @@ impl World {
             mix(rgb(0x41509A), rgb(0xE8ECF8), smooth((l - 0.3) / 0.55))
         });
         w.mini = [mini.upload_static(), sketch.upload_static()];
-        (w.tiles, w.groups) = mesh::tiles(
+        (w.tiles, w.groups, w.super_groups) = mesh::tiles(
             [ground, props, lo, decor, grass],
             coarse_ground,
             mesh::TileLayers {
                 props: !crate::prof::skip("props"),
                 flowers: !crate::prof::skip("flowers"),
                 grass: !crate::prof::skip("grass"),
+                ground_subdiv,
+                coarse_subdiv,
             },
         );
         w.top = w.tiles.iter().map(|t| t.top).fold(w.radius, f32::max);
@@ -2538,13 +2553,18 @@ impl World {
         // Cloud banks: soft overlapping puffs, brighter in daylight.
         let day = (1.0 - sky.night) * (1.0 - warp);
         if day > 0.02 {
+            let puffs = if gl::handheld_lod() { 5 } else { 7 };
+            let half = (puffs - 1) as f32 * 0.5;
             for (k, (d, axis, speed, size)) in self.clouds.iter().enumerate() {
                 let p = d.rotate(*axis, t * speed) * (self.radius + 3.6);
+                if (p - cam).dot(s.fwd) < -size * 2.5 {
+                    continue;
+                }
                 let up = p.norm();
                 let side = axis.cross(up).norm();
-                for i in 0..7 {
+                for i in 0..puffs {
                     let f = i as f32;
-                    let o = side * ((f - 3.0) * 0.32 * size) + up * ((f * 1.7 + k as f32).sin() * 0.12 * size);
+                    let o = side * ((f - half) * 0.36 * size) + up * ((f * 1.7 + k as f32).sin() * 0.12 * size);
                     let s2 = size * (0.55 + 0.35 * (f * 2.3 + k as f32).sin().abs());
                     s.billboard(p + o, s2, rgba(mix(sky.sun_col, rgb(0xFFFFFF), 0.5), 0.16 * day));
                 }
@@ -2563,7 +2583,9 @@ impl World {
 
     /// Queues the visible planet tiles front to back for early depth rejection.
     fn queue_tiles(&self, gl: &Gl, cam: V3, fwd: V3, detail: f32) {
-        let (close, near, group, mid) = (CLOSE * detail, NEAR * detail, GROUP * detail, MID * detail);
+        let (close0, near0, group0, mid0) =
+            if gl::handheld_lod() { (2.2, 4.2, 5.5, 7.0) } else { (CLOSE, NEAR, GROUP, MID) };
+        let (close, near, group, mid) = (close0 * detail, near0 * detail, group0 * detail, mid0 * detail);
         let cells = self.tiles.iter().map(|t| (t.dir, t.ang, t.low));
         let horizon = Horizon::new(cam, self.floor, cells);
         let mut visible = Vec::with_capacity(self.tiles.len());
@@ -2576,23 +2598,41 @@ impl World {
         }
         visible.sort_by(|a, b| a.0.total_cmp(&b.0));
         // A group whose cells in view are all some way off is drawn as one
-        // mesh, where its nearest cell would have been.
+        // mesh, where its nearest cell would have been. Four distant groups
+        // sharing an icosphere(0) face collapse further into one super-group.
         let mut near_cells = vec![0u8; self.groups.len()];
         let mut grouped = vec![0u8; self.groups.len()];
+        let mut super_near = vec![0u8; self.super_groups.len()];
+        let mut super_grouped = vec![0u8; self.super_groups.len()];
         for (dist, tile) in &visible {
+            let sg = tile.group / 4;
             if *dist < group {
                 near_cells[tile.group] += 1;
+                super_near[sg] += 1;
             } else {
                 grouped[tile.group] += 1;
+                super_grouped[sg] += 1;
             }
         }
         let mut drawn = vec![false; self.groups.len()];
+        let mut super_drawn = vec![false; self.super_groups.len()];
         for (dist, tile) in visible {
             let cells = &self.groups[tile.group];
+            let sg = tile.group / 4;
             let (mesh, lod) = if dist < close {
                 (tile.close, "close")
             } else if dist < near {
                 (tile.near, "near")
+            } else if super_near[sg] == 0 && super_grouped[sg] > 1 {
+                if std::mem::replace(&mut super_drawn[sg], true) {
+                    continue;
+                }
+                let sup = &self.super_groups[sg];
+                if dist < mid {
+                    (sup.mid, "mid")
+                } else {
+                    (sup.far, "far")
+                }
             } else if near_cells[tile.group] == 0 && grouped[tile.group] > 1 {
                 if std::mem::replace(&mut drawn[tile.group], true) {
                     continue;
@@ -2622,6 +2662,7 @@ impl World {
         let kind = self.kind;
         let ground = move |n: V3| ground_r(kind, n);
         let troubles = !crate::prof::skip("troubles");
+        let prop_dist = if gl::handheld_lod() { 14.0 } else { f32::MAX };
         // Too small to make out beyond a few steps.
         let near = |n: V3| troubles && (n * ground(n) - cam).len() < 8.0;
         for c in self.caterpillars.iter().filter(|c| near(c.n)) {
@@ -2635,10 +2676,12 @@ impl World {
         }
         for c in self.cinders.iter().filter(|_| troubles) {
             let at = c.pos(&ground);
-            gl.part(kit.ball, place(at, c.to, any_perp(c.to), v3(0.05, 0.05, 0.05)), rgb(0x6A2A18), 0.6, Ink::None);
+            if (at - cam).len() < prop_dist {
+                gl.part(kit.ball, place(at, c.to, any_perp(c.to), v3(0.05, 0.05, 0.05)), rgb(0x6A2A18), 0.6, Ink::None);
+            }
         }
         for v in &self.volcanoes {
-            if v.active {
+            if v.active && (v.top - cam).len() < prop_dist {
                 let x = any_perp(v.n);
                 let glow = 1.0 + 0.4 * (t * 3.0 + v.puff).sin() + v.pressure.max(0.0) * 1.5;
                 // The lava pool in its crater.
@@ -2654,6 +2697,9 @@ impl World {
         // Sprouts that spread are troubles too.
         let shown = if troubles { self.sprouts.len() } else { self.first_sprouts };
         for s in &self.sprouts[..shown.min(self.sprouts.len())] {
+            if (s.pos - cam).len() >= prop_dist {
+                continue;
+            }
             let (pos, g, spin) = match s.pulled {
                 Some(age) if age < 0.9 => {
                     let u = age / 0.9;
@@ -2682,7 +2728,7 @@ impl World {
                 );
             }
         }
-        if let Some(r) = &self.rose {
+        if let Some(r) = self.rose.as_ref().filter(|r| (r.pos - cam).len() < prop_dist) {
             let x = any_perp(r.n);
             gl.part(kit.stub, place(r.pos - r.n * 0.01, r.n, x, v3(0.13, 0.025, 0.13)), rgb(0xC9A55A), 0.0, ri);
             let sway = wind * ((t * 1.6).sin() * 0.05) + r.look * 0.12 * r.open;
@@ -2717,7 +2763,7 @@ impl World {
             }
             gl.part(kit.ball, place(head + dir * 0.012, dir, x, v3(0.027, 0.034, 0.027)), rgb(0xC22F40), 0.05, ri);
         }
-        if let Some(l) = &self.lamp {
+        if let Some(l) = self.lamp.as_ref().filter(|l| (l.head - cam).len() < prop_dist) {
             let x = any_perp(l.n);
             let iron = rgb(0x34304A);
             gl.part(kit.cone, place(l.head + l.n * 0.055, l.n, x, v3(0.075, 0.07, 0.075)), iron, 0.0, ri);
@@ -2730,17 +2776,19 @@ impl World {
             );
             gl.part(kit.stub, place(l.head - l.n * 0.075, l.n, x, v3(0.045, 0.02, 0.045)), iron, 0.0, ri);
         }
-        if let Some(k) = &self.keeper {
+        if let Some(k) = self.keeper.as_ref().filter(|k| (k.pos - cam).len() < prop_dist) {
             if self.models {
                 World::draw_pole(gl, kit, k);
             } else {
                 self.draw_keeper(gl, kit, k, t);
             }
         }
-        if let Some(f) = self.fox.as_ref().filter(|_| !self.models) {
+        if let Some(f) =
+            self.fox.as_ref().filter(|f| !self.models && (f.n * ground_r(self.kind, f.n) - cam).len() < prop_dist)
+        {
             draw_fox(gl, kit, f, ground_r(self.kind, f.n), t);
         }
-        if let Some(f) = &self.prop {
+        if let Some(f) = self.prop.as_ref().filter(|f| (f.o - cam).len() < prop_dist) {
             let a = t * 0.9 + (t * 0.3).sin();
             for k in [0.0, PI] {
                 let blade = f.x.rotate(f.z, a + k);

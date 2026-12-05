@@ -193,6 +193,7 @@ fn main() {
         let covered = app.hud && app.book_covers();
         if !direct && !covered {
             app.render(false);
+            app.prepare_post();
         }
         if app.hud {
             hud::prepare(&app, k);
@@ -201,7 +202,11 @@ fn main() {
         prof::mark("hud-prepare");
         unsafe {
             ffi::BeginDrawing();
-            ffi::ClearBackground(gl::rgb(0x000000));
+            // Always clear the framebuffer at pass start: on tile-based GPUs
+            // (Mali/Panfrost) clearing avoids a full-screen DRAM tile reload.
+            // When the book covers the screen, clearing straight to NIGHT also
+            // replaces the full-screen blended background rectangle.
+            ffi::ClearBackground(if covered { book::NIGHT } else { gl::rgb(0x000000) });
         }
         if covered {
         } else if direct {
