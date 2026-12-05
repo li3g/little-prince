@@ -155,7 +155,9 @@ Do not pin the GPU clock by hand: setting `min_freq` of `/sys/class/devfreq/ff40
 
 ## Release
 
-Pull requests run `.github/workflows/store-ci.yml`: it tests and packages the game for Gizlet OS on an ARM64 Linux runner and for Windows x64. To publish, change `version` in `gizlet.toml` and merge to `main`; once both packages build, gizlet/.github's shared Store workflow creates `v<version>`, publishes the GitHub Release with them and waits for the Gizlet Store's checks. A merge with an unchanged version only runs the checks; to retry a release, run the workflow on its tag.
+Pull requests run `.github/workflows/store-ci.yml` to test and package the game for Gizlet OS and Windows x64. Every push to `main`, including documentation changes, publishes both packages to the Store's dev channel as `v<version>-dev.<run number>` on a GitHub pre-release. To retry a development release, rerun the latest workflow on `main`.
+
+To publish to the default stable channel, push the tag `v<version>` on a commit in `main` whose `gizlet.toml` declares that version. After a stable release, raise the plain version in a pull request so upcoming dev builds sort above it.
 
 The game runs on macOS, and `scripts/package.sh` can build `aarch64-apple-darwin` and `x86_64-apple-darwin` packages, but they are not published yet: GitHub never started a hosted macOS runner for this repository (each attempt was cancelled after 15 minutes in the queue), so CI cannot build them for a release. When it can, declare both targets as `full` packages in `gizlet.toml` and add the macOS job from gizlet/skill's Store CI template, which runs `./scripts/dev.sh package aarch64-apple-darwin x86_64-apple-darwin`.
 
