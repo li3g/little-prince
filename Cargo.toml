@@ -13,13 +13,14 @@ path = "src/main.rs"
 
 [features]
 # Gizlet OS: link Gizlet runtime 1's libraylib.so.600 (DRM, OpenGL ES 2)
-# instead of letting raylib-sys build a desktop raylib.
-gizlet-os = ["rayui/gizlet-os"]
+# instead of letting raylib-sys build a desktop raylib, and read the
+# handheld's controls from evdev through gizlet-device-input.
+gizlet-os = ["rayui/gizlet-os", "gizlet-device-input/evdev"]
 
 [dependencies]
 raylib-sys = "6.0"
-rayui = { git = "https://github.com/gizlet/rayui", tag = "v0.1.1" }
-serde_json = "1"
+rayui = { git = "https://github.com/gizlet/rayui", tag = "v0.4.1" }
+gizlet-device-input = { git = "https://github.com/gizlet/device-input", tag = "v1.4.2", features = ["raylib"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

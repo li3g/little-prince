@@ -54,7 +54,7 @@ A 3D game for [Gizlet OS](https://github.com/gizlet/os) handhelds such as the R3
 
 The Store has no Mac package yet (see [Release](#release)), so run it from source. You need [rustup](https://rustup.rs), CMake (raylib-sys builds raylib for the desktop) and [Git LFS](https://git-lfs.com) for the models and images.
 
-The interface uses [rayui v0.1.1](https://github.com/gizlet/rayui/releases/tag/v0.1.1) for text drawing and measurement. To preview the Runtime typeface on a desktop, set `GIZLET_FONT_DIR` to the directory containing `GizletSans-Regular.ttf` and `GizletSans-Bold.ttf`. With the variable unset or an incomplete font pair, rayui uses its bundled fonts. Use the `dialog-long`, `chapter`, `turn`, `journal` and `settings` capture scenes with `LITTLEPRINCE_WINDOW=640x480` to check both font paths.
+The interface uses [rayui v0.4.1](https://github.com/gizlet/rayui/releases/tag/v0.4.1) for text drawing and measurement. To preview the Runtime typeface on a desktop, set `GIZLET_FONT_DIR` to the directory containing `GizletSans-Regular.ttf` and `GizletSans-Bold.ttf`. With the variable unset or an incomplete font pair, rayui uses its bundled fonts. Use the `dialog-long`, `chapter`, `turn`, `journal` and `settings` capture scenes with `LITTLEPRINCE_WINDOW=640x480` to check both font paths.
 
 ```sh
 git lfs install
@@ -70,11 +70,11 @@ cd little-prince
 | Q / E | L / R | Turn the camera left and right |
 | R / F | Right stick | Turn the camera up and down; the stick turns it every way |
 | U | Y | Effects: high, mid, low |
-| Tab | Select | Journal: the planets as you left them, and achievements |
-| Esc or P | Start | Pause menu: resume, settings, statistics, save and return to the title; settings on the title |
+| O | Select | Journal: the planets as you left them, and achievements |
+| P | Start | Pause menu: resume, settings, statistics, save and return to the title; settings on the title |
 | Backspace or J | B | Back, in menus |
 
-These are the default keys and controller buttons. Gizlet for Windows and macOS can change them, and the sticks' dead zones, under **Settings → Controllers**, and pass the change in `GIZLET_INPUT_CONFIG` as the [desktop input guide](https://github.com/gizlet/skill/blob/main/skills/gizlet-dev/references/desktop-input.md) describes.
+These are the default keys and controller buttons from [gizlet/device-input](https://github.com/gizlet/device-input). Escape, Tab, F1–F12 and modifier keys are reserved for the system and are never bound. Gizlet for Windows and macOS can change them, and the sticks' dead zones, under **Settings → Controllers**, and pass the change in `GIZLET_INPUT_CONFIG`.
 
 The title, the journeys and the star map are pages of one storybook floating in the night. On the title its cover turns slowly; A opens it at the three journeys, each with its own bookmark: choose one to continue it, or an empty one to start; X twice moves the chosen journey aside (to `slotN.txt.old`). The game saves on arriving at a planet, on scoring, when the pause menu opens, on returning to the title and on quitting, and every minute. The settings hold the language, effects level, performance panel, volume and inverted camera, for all journeys.
 
@@ -91,7 +91,7 @@ Left alone on the title for 12 seconds, it plays by itself (autoplay) and moves 
 | `GIZLET_LANG=en` | Start in English, unless a language was chosen in the settings |
 | `GIZLET_SAVE_DIR=DIR` | Where journeys (`slot1.txt` to `slot3.txt`) and `settings.txt` are kept; `./save` by default. Gizlet OS sets it for each app |
 | `GIZLET_INPUT_CONFIG` | A Gizlet Launcher's key and controller mapping file; with it, `GIZLET_SWAP_AB` does not apply |
-| `GIZLET_SWAP_AB=1` | Swap A and B |
+| `GIZLET_SWAP_AB=1` | Swap the controllers' A and B buttons (ignored when `GIZLET_INPUT_CONFIG` is set) |
 | `LITTLEPRINCE_WINDOW=WxH` | Desktop window size (1280x960 by default) |
 | `LITTLEPRINCE_AUTOPLAY=1` | Start autoplay at once |
 | `LITTLEPRINCE_MUTE=1` | No sound |
@@ -125,7 +125,7 @@ It writes `dist/io.github.li3g.littleprince-<version>-x86_64-pc-windows-msvc-ful
 
 ## Run on Gizlet OS
 
-On the device the game links Gizlet runtime 1's `libraylib.so.600`, built for DRM with OpenGL ES 3.0 (ES 2 runtimes work too; the shaders follow the context raylib makes), and reads the handheld's buttons from evdev. `./scripts/dev.sh package` builds the application and writes its `.gzl` package.
+On the device the game links Gizlet runtime 1's `libraylib.so.600`, built for DRM with OpenGL ES 3.0 (ES 2 runtimes work too; the shaders follow the context raylib makes), and reads the handheld's buttons from evdev through `gizlet-device-input`. `./scripts/dev.sh package` builds the application and writes its `.gzl` package.
 
 Install Python 3.11 or newer, [zig](https://ziglang.org), and the Rust `aarch64-unknown-linux-gnu` target. Build runtime 1's `libraylib.so` in [gizlet/os](https://github.com/gizlet/os) with `bazel build --config=r36s //runtime:raylib`.
 
@@ -191,8 +191,7 @@ The game runs on macOS, and `scripts/package.sh` can build `aarch64-apple-darwin
 | `src/script.rs`, `tests/scripts`, `scripts/play-tests.sh` | Button replays and the ones played as tests |
 | `src/stats.rs` | CPU, memory, temperature and clock readings |
 | `src/prof.rs` | The frame profiler |
-| `src/input.rs`, `src/evdev.rs` | Keyboard, gamepads and the handheld's evdev devices (from [gizlet/overeaten](https://github.com/gizlet/overeaten)) |
-| `src/input_config.rs`, `tests/desktop-input-*.json` | The Launchers' key and controller mapping, copied from [gizlet/skill](https://github.com/gizlet/skill/tree/main/skills/gizlet-dev/assets/desktop-input) with its shared test cases |
+| `src/input.rs` | Controls via [gizlet/device-input](https://github.com/gizlet/device-input) (keyboard, gamepads and Gizlet OS evdev), menu repeat and script replay |
 | `scripts/package.sh`, `scripts/pack.py`, `scripts/zig-cc`, `scripts/msvc-static-crt.cmake` | The Gizlet OS, Windows and macOS builds and `.gzl` packaging |
 | `assets/` | The hero, the lamplighter and the fox, fallback font notices and the icon |
 | `scripts/npc.py` | Turns Quaternius's models into the lamplighter and the fox (run with Blender) |

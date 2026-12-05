@@ -512,10 +512,13 @@ pub struct Fonts {
     painter: RefCell<Painter>,
 }
 
+fn seed_labels() -> impl Iterator<Item = &'static str> {
+    ALL.into_iter().flat_map(|key| [s(key, Lang::Zh), s(key, Lang::En)]).chain([EXTRA])
+}
+
 impl Fonts {
     pub fn new(zoom: f32) -> Fonts {
-        let labels = ALL.into_iter().flat_map(|key| [s(key, Lang::Zh), s(key, Lang::En)]).chain([EXTRA]);
-        let mut painter = Painter::new(SharedFonts::new(labels), Default::default());
+        let mut painter = Painter::new(SharedFonts::new(seed_labels()), Default::default());
         painter.scale = 1.0;
         painter.dpi = zoom.round().max(1.0);
         Fonts { painter: RefCell::new(painter) }
@@ -583,5 +586,15 @@ mod tests {
     #[test]
     fn the_credit_names_the_source() {
         assert_eq!(s(T::CreditUrl, Lang::Zh), "github.com/gizlet/little-prince");
+    }
+
+    #[test]
+    fn seed_covers_all_ui_strings_without_atlas_rebuild() {
+        let mut fonts = SharedFonts::new(seed_labels());
+        for t in ALL {
+            assert!(!fonts.ensure(s(t, Lang::Zh)), "missing zh glyph in {t:?}");
+            assert!(!fonts.ensure(s(t, Lang::En)), "missing en glyph in {t:?}");
+        }
+        assert!(!fonts.ensure(EXTRA), "missing glyph in EXTRA");
     }
 }
