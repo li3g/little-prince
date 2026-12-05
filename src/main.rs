@@ -8,7 +8,8 @@
 //!
 //! Environment:
 //! - `GIZLET_LANG=en`: start in English (Simplified Chinese otherwise).
-//! - `GIZLET_SWAP_AB=1`: swap the A and B buttons.
+//! - `GIZLET_INPUT_CONFIG`: path to a Gizlet Launcher key and controller mapping file.
+//! - `GIZLET_SWAP_AB=1`: swap the controllers' A and B buttons (ignored when `GIZLET_INPUT_CONFIG` is set).
 //! - `LITTLEPRINCE_WINDOW=WxH`: the desktop window size (default 1280x960).
 //! - `LITTLEPRINCE_AUTOPLAY=1`: start autoplay at once.
 //! - `LITTLEPRINCE_MUTE=1`: no sound.
@@ -31,14 +32,11 @@ mod achieve;
 mod app;
 mod book;
 mod dialog;
-#[cfg(all(target_os = "linux", feature = "gizlet-os"))]
-mod evdev;
 mod fx;
 mod gl;
 mod hero;
 mod hud;
 mod input;
-mod input_config;
 mod math;
 mod menu;
 mod mesh;
