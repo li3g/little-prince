@@ -16,6 +16,17 @@ use std::ffi::CString;
 
 const GLES: bool = cfg!(feature = "gizlet-os");
 
+/// Whether handheld LOD budgets are active: on by default on Gizlet OS,
+/// overridable on any target via `LITTLEPRINCE_LOD=1` / `0`.
+pub fn handheld_lod() -> bool {
+    static LOD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LOD.get_or_init(|| match std::env::var("LITTLEPRINCE_LOD").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => GLES,
+    })
+}
+
 pub const W: i32 = 640;
 pub const H: i32 = 480;
 
@@ -60,17 +71,16 @@ fn source(vertex: bool, body: &str) -> CString {
     let es3 = unsafe { ffi::rlGetVersion() } == ffi::rlGlVersion::RL_OPENGL_ES_30 as i32;
     let head = match (GLES, es3, vertex) {
         (true, false, true) => "#version 100\n",
-        (true, false, false) => concat!(
-            "#version 100\n#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif\n",
-            "#define FRAG gl_FragColor\n"
-        ),
+        (true, false, false) => "#version 100\nprecision mediump float;\n#define FRAG gl_FragColor\n",
         (true, true, true) => "#version 300 es\n#define attribute in\n#define varying out\n#define texture2D texture\n",
         (true, true, false) => concat!(
-            "#version 300 es\nprecision highp float;\n#define varying in\n#define texture2D texture\n",
+            "#version 300 es\nprecision mediump float;\n#define varying in\n#define texture2D texture\n",
             "out vec4 fragOut;\n#define FRAG fragOut\n"
         ),
         (false, _, true) => "#version 330\n#define attribute in\n#define varying out\n#define texture2D texture\n",
-        (false, _, false) => "#version 330\n#define varying in\n#define texture2D texture\nout vec4 fragOut;\n#define FRAG fragOut\n",
+        (false, _, false) => {
+            "#version 330\n#define varying in\n#define texture2D texture\nout vec4 fragOut;\n#define FRAG fragOut\n"
+        }
     };
     CString::new(format!("{head}{body}")).expect("shader source")
 }
@@ -184,7 +194,9 @@ void main() {
     float day = smoothstep(-0.28, 0.18, dot(up, sunDir));
     vec3 light = mix(shadeCol, sunCol * 0.9, lit * day) + skyCol * (0.06 + 0.1 * (dot(n, up) * 0.5 + 0.5));
     vec3 col = base * light;
-    col += lamp_light(base, n, lampPos - vW, lampCol);
+    if (lampCol.r > 0.0) {
+        col += lamp_light(base, n, lampPos - vW, lampCol);
+    }
     vec3 v = normalize(camPos - vW);
     float rim = 1.0 - max(dot(n, v), 0.0);
     col += rimCol * smoothstep(0.62, 0.74, rim) * lit * day * 0.22 * vC.a;
@@ -320,7 +332,9 @@ void main() {
     float lit = smoothstep(-0.02, 0.07, dot(n, sunDir));
     float day = smoothstep(-0.28, 0.18, dot(up, sunDir));
     vec3 col = base * (mix(shadeCol, sunCol * 0.9, lit * day) + skyCol * (0.06 + 0.1 * (dot(n, up) * 0.5 + 0.5)));
-    col += lamp_light(base, n, lampPos - vW, lampCol);
+    if (lampCol.r > 0.0) {
+        col += lamp_light(base, n, lampPos - vW, lampCol);
+    }
     float rim = 1.0 - max(dot(n, normalize(camPos - vW)), 0.0);
     col += rimCol * smoothstep(0.62, 0.74, rim) * lit * day * 0.22;
     col += base * vC.a;
@@ -407,7 +421,9 @@ void main() {
     float lit = smoothstep(-0.02, 0.07, dot(n, sunDir));
     float day = smoothstep(-0.28, 0.18, dot(up, sunDir));
     vec3 col = base * (mix(shadeCol, sunCol * 0.95, lit * day) + skyCol * (0.08 + 0.12 * (dot(n, up) * 0.5 + 0.5)));
-    col += lamp_light(base, n, lampPos - vW, lampCol);
+    if (lampCol.r > 0.0) {
+        col += lamp_light(base, n, lampPos - vW, lampCol);
+    }
     float rim = 1.0 - max(dot(n, normalize(camPos - vW)), 0.0);
     col += rimCol * smoothstep(0.6, 0.72, rim) * (0.25 + 0.75 * lit * day) * 0.3;
     float f = fog_factor(camPos - vW, fogRange);
@@ -461,6 +477,23 @@ void main() {
 }
 "#;
 
+const PRESENT_FX1_FS: &str = r#"
+varying vec2 fragTexCoord;
+uniform sampler2D texture0;
+uniform sampler2D paper;
+uniform float flash;
+void main() {
+    vec2 uv = fragTexCoord;
+    vec2 d = uv - vec2(0.5);
+    vec3 c = texture2D(texture0, uv).rgb;
+    float p = texture2D(paper, uv * vec2(9.0, 6.75)).r;
+    c *= (1.0 + (p - 0.5) * 0.08) * (1.0 - 0.42 * smoothstep(0.16, 0.6, dot(d, d)));
+    c *= vec3(1.018, 1.0, 0.97);
+    c = mix(c, vec3(1.0), flash);
+    FRAG = vec4(c, 1.0);
+}
+"#;
+
 const COMPOSITE_FS: &str = r#"
 varying vec2 fragTexCoord;
 uniform sampler2D texture0;
@@ -478,24 +511,40 @@ void main() {
     float r2 = dot(d, d);
     vec3 c;
     if (warp > 0.001) {
-        c = vec3(0.0);
-        for (int i = 0; i < 6; i++) {
-            float k = 1.0 - warp * 0.04 * float(i);
-            c += texture2D(texture0, vec2(0.5) + d * k).rgb;
+        if (WARP_TAPS <= 3) {
+            vec3 c0 = texture2D(texture0, uv).rgb;
+            vec3 c1 = texture2D(texture0, vec2(0.5) + d * (1.0 - warp * 0.07)).rgb;
+            vec3 c2 = texture2D(texture0, vec2(0.5) + d * (1.0 - warp * 0.14)).rgb;
+            c = (c0 + c1 + c2) * 0.3333;
+            if (aberr > 0.001) {
+                c.r = mix(c.r, c0.r, 0.55 * aberr);
+                c.b = mix(c.b, c2.b, 0.55 * aberr);
+            }
+        } else {
+            c = vec3(0.0);
+            for (int i = 0; i < WARP_TAPS; i++) {
+                float k = 1.0 - warp * WARP_STEP * float(i);
+                c += texture2D(texture0, vec2(0.5) + d * k).rgb;
+            }
+            c /= float(WARP_TAPS);
+            if (aberr > 0.001) {
+                vec2 o = d * aberr * 0.03;
+                c.r = mix(c.r, texture2D(texture0, uv + o).r, 0.85);
+                c.b = mix(c.b, texture2D(texture0, uv - o).b, 0.85);
+            }
         }
-        c /= 6.0;
     } else {
         c = texture2D(texture0, uv).rgb;
-    }
-    if (aberr > 0.001) {
-        vec2 o = d * aberr * 0.03;
-        c.r = mix(c.r, texture2D(texture0, uv + o).r, 0.85);
-        c.b = mix(c.b, texture2D(texture0, uv - o).b, 0.85);
+        if (aberr > 0.001) {
+            vec2 o = d * aberr * 0.03;
+            c.r = mix(c.r, texture2D(texture0, uv + o).r, 0.85);
+            c.b = mix(c.b, texture2D(texture0, uv - o).b, 0.85);
+        }
     }
     if (bloomAmt > 0.0) {
         c += texture2D(bloom, uv).rgb * bloomAmt;
     }
-    if (paperAmt > 0.0) {
+    if (paperAmt > 0.0 && (WARP_TAPS > 3 || warp <= 0.02)) {
         float p = texture2D(paper, uv * vec2(9.0, 6.75)).r;
         c *= 1.0 + (p - 0.5) * 0.08 * paperAmt;
         c = mix(c, c * vec3(1.03, 1.0, 0.95), paperAmt * 0.6);
@@ -581,6 +630,7 @@ pub struct Gl {
     outline: Uniforms,
     bright: Uniforms,
     blur: Uniforms,
+    present_fx1: Uniforms,
     composite: Uniforms,
     lit_mat: Material,
     outline_mat: Material,
@@ -685,6 +735,11 @@ impl Gl {
         let skin = load(Some(SKIN_VS), &format!("{LIGHTING_GLSL}{SKIN_FS}"));
         let rig = load(Some(&format!("{RIG_HEAD}{RIG_VS}")), &format!("{LIGHTING_GLSL}{RIG_FS}"));
         let rig_outline = load(Some(&format!("{OUTLINE_GLSL}{RIG_HEAD}{RIG_OUTLINE_VS}")), OUTLINE_FS);
+        let composite_fs = if handheld_lod() {
+            format!("#define WARP_TAPS 3\n#define WARP_STEP 0.08\n{COMPOSITE_FS}")
+        } else {
+            format!("#define WARP_TAPS 6\n#define WARP_STEP 0.04\n{COMPOSITE_FS}")
+        };
         Gl {
             lit: Uniforms::new(lit),
             skin: Uniforms::new(skin),
@@ -699,7 +754,8 @@ impl Gl {
             outline: Uniforms::new(outline),
             bright: Uniforms::new(load(None, BRIGHT_FS)),
             blur: Uniforms::new(load(None, BLUR_FS)),
-            composite: Uniforms::new(load(None, COMPOSITE_FS)),
+            present_fx1: Uniforms::new(load(None, PRESENT_FX1_FS)),
+            composite: Uniforms::new(load(None, &composite_fs)),
             lit_mat: material(lit),
             outline_mat: material(outline),
             sprite: sprite_texture(64, |d| (1.0 - d).max(0.0).powf(2.2)),
@@ -713,6 +769,14 @@ impl Gl {
             outlines: Cell::new(true),
             hero_ink: Cell::new(true),
         }
+    }
+
+    /// Sets the lighting for the `lit` shader alone (used by offscreen mini-planets).
+    pub fn light_lit(&self, l: &Lighting) {
+        Self::light_one(&self.lit, l);
+        self.lit.v3("rimCol", vec3(l.rim));
+        self.lit.f("emissive", 0.0);
+        self.lit.f("fresnel", 0.0);
     }
 
     /// Sets the lighting every lit draw this frame uses.
@@ -923,8 +987,13 @@ impl Gl {
         self.lit.f("fresnel", 0.0);
     }
 
-    /// Draws the 640×480 scene to the screen at `dest` with the effects in `post`.
-    pub fn present(&self, post: &Post, dest: ffi::Rectangle) {
+    /// Runs the offscreen bloom passes into `self.small` before `BeginDrawing`,
+    /// avoiding mid-frame FBO switches on tile-based GPUs (Panfrost).
+    pub fn prepare_post(&self, post: &Post) {
+        let bloom = post.level >= 2 && !crate::prof::skip("bloom");
+        if !bloom {
+            return;
+        }
         let flip = |t: &RenderTexture2D| ffi::Rectangle {
             x: 0.0,
             y: 0.0,
@@ -933,44 +1002,79 @@ impl Gl {
         };
         let origin = ffi::Vector2 { x: 0.0, y: 0.0 };
         let white = rgb(0xFFFFFF);
+        let sw = self.small[0].texture.width as f32;
+        let sh = self.small[0].texture.height as f32;
+        let full = ffi::Rectangle { x: 0.0, y: 0.0, width: sw, height: sh };
+        unsafe {
+            ffi::rlDrawRenderBatchActive();
+            ffi::rlDisableColorBlend();
+            self.bright.f("threshold", post.threshold);
+            ffi::BeginTextureMode(self.small[0]);
+            ffi::BeginShaderMode(self.bright.shader);
+            ffi::DrawTexturePro(self.scene.texture, flip(&self.scene), full, origin, 0.0, white);
+            ffi::EndShaderMode();
+            ffi::EndTextureMode();
+            let passes: &[[f32; 2]] = if handheld_lod() {
+                &[[1.5 / sw, 0.0], [0.0, 1.5 / sh]]
+            } else {
+                &[[1.0 / sw, 0.0], [0.0, 1.0 / sh], [2.0 / sw, 0.0], [0.0, 2.0 / sh]]
+            };
+            for (i, &d) in passes.iter().enumerate() {
+                let (src, dst) = (&self.small[i % 2], self.small[(i + 1) % 2]);
+                ffi::BeginTextureMode(dst);
+                ffi::BeginShaderMode(self.blur.shader);
+                self.blur.v2("dir", d);
+                ffi::DrawTexturePro(src.texture, flip(src), full, origin, 0.0, white);
+                ffi::EndShaderMode();
+                ffi::EndTextureMode();
+            }
+            ffi::rlDrawRenderBatchActive();
+            ffi::rlEnableColorBlend();
+        }
+    }
+
+    /// Draws the 640×480 scene to the screen at `dest` with the effects in `post`.
+    pub fn present(&self, post: &Post, dest: ffi::Rectangle) {
+        let src = ffi::Rectangle {
+            x: 0.0,
+            y: 0.0,
+            width: self.scene.texture.width as f32,
+            height: -(self.scene.texture.height as f32),
+        };
+        let origin = ffi::Vector2 { x: 0.0, y: 0.0 };
+        let white = rgb(0xFFFFFF);
         let bloom = post.level >= 2 && !crate::prof::skip("bloom");
         let lens = post.level >= 1;
         unsafe {
-            if bloom {
-                // Bright parts at a quarter of the size, blurred across then down, twice.
-                let sw = self.small[0].texture.width as f32;
-                let sh = self.small[0].texture.height as f32;
-                let full = ffi::Rectangle { x: 0.0, y: 0.0, width: sw, height: sh };
-                self.bright.f("threshold", post.threshold);
-                ffi::BeginTextureMode(self.small[0]);
-                ffi::BeginShaderMode(self.bright.shader);
-                ffi::DrawTexturePro(self.scene.texture, flip(&self.scene), full, origin, 0.0, white);
+            // The scene fills `dest` opaquely: turning blending off skips
+            // tile color reads and blend ALU across all 1024×768 pixels.
+            ffi::rlDrawRenderBatchActive();
+            ffi::rlDisableColorBlend();
+            if !lens && post.flash <= 0.001 {
+                ffi::DrawTexturePro(self.scene.texture, src, dest, origin, 0.0, white);
+            } else if lens && !bloom && post.warp <= 0.001 && post.aberr <= 0.001 {
+                let p = &self.present_fx1;
+                ffi::BeginShaderMode(p.shader);
+                p.f("flash", post.flash);
+                p.tex("paper", self.paper);
+                ffi::DrawTexturePro(self.scene.texture, src, dest, origin, 0.0, white);
                 ffi::EndShaderMode();
-                ffi::EndTextureMode();
-                for (i, d) in
-                    [[1.0 / sw, 0.0], [0.0, 1.0 / sh], [2.0 / sw, 0.0], [0.0, 2.0 / sh]].into_iter().enumerate()
-                {
-                    let (src, dst) = (&self.small[i % 2], self.small[(i + 1) % 2]);
-                    ffi::BeginTextureMode(dst);
-                    ffi::BeginShaderMode(self.blur.shader);
-                    self.blur.v2("dir", d);
-                    ffi::DrawTexturePro(src.texture, flip(src), full, origin, 0.0, white);
-                    ffi::EndShaderMode();
-                    ffi::EndTextureMode();
-                }
+            } else {
+                let c = &self.composite;
+                ffi::BeginShaderMode(c.shader);
+                c.f("bloomAmt", if bloom { post.bloom } else { 0.0 });
+                c.f("aberr", if lens { post.aberr } else { 0.0 });
+                c.f("warp", if lens { post.warp } else { 0.0 });
+                c.f("flash", post.flash);
+                c.f("vignette", if lens { 0.42 } else { 0.0 });
+                c.f("paperAmt", if lens { 1.0 } else { 0.0 });
+                c.tex("bloom", self.small[0].texture);
+                c.tex("paper", self.paper);
+                ffi::DrawTexturePro(self.scene.texture, src, dest, origin, 0.0, white);
+                ffi::EndShaderMode();
             }
-            let c = &self.composite;
-            ffi::BeginShaderMode(c.shader);
-            c.f("bloomAmt", if bloom { post.bloom } else { 0.0 });
-            c.f("aberr", if lens { post.aberr } else { 0.0 });
-            c.f("warp", if lens { post.warp } else { 0.0 });
-            c.f("flash", post.flash);
-            c.f("vignette", if lens { 0.42 } else { 0.0 });
-            c.f("paperAmt", if lens { 1.0 } else { 0.0 });
-            c.tex("bloom", self.small[0].texture);
-            c.tex("paper", self.paper);
-            ffi::DrawTexturePro(self.scene.texture, flip(&self.scene), dest, origin, 0.0, white);
-            ffi::EndShaderMode();
+            ffi::rlDrawRenderBatchActive();
+            ffi::rlEnableColorBlend();
         }
     }
 }

@@ -149,17 +149,21 @@ const INK_CELLS: f32 = 24.0;
 /// no outline of their own.
 const INK_MIN_PART: f32 = 0.05;
 
+/// Four dynamic buffers in rotation so CPU uploads never overwrite a buffer
+/// Panfrost still reads 2–3 frames in flight.
+const HERO_BUFS: usize = 4;
+
 pub struct Hero {
     pub name: String,
     model: Model,
     anims: *mut ModelAnimation,
     count: usize,
-    /// Two copies, written in turn, so a frame never rewrites the one the
-    /// GPU may still be drawing from the frame before.
-    meshes: [Mesh; 2],
+    /// Four copies, written in turn, so a frame never rewrites a buffer the
+    /// GPU may still be drawing from an earlier frame in flight.
+    meshes: [Mesh; HERO_BUFS],
     /// The same vertices with fewer triangles, for the ink outline: on the
     /// handheld's GPU every triangle costs fragment time, however small.
-    ink: [Mesh; 2],
+    ink: [Mesh; HERO_BUFS],
     ink_dirty: Cell<bool>,
     buf: usize,
     tex: Texture2D,
@@ -171,6 +175,8 @@ pub struct Hero {
     wts: Vec<f32>,
     out_pos: Vec<f32>,
     out_nrm: Vec<f32>,
+    pose_buf: Vec<Transform>,
+    prev_buf: Vec<Transform>,
     bones: usize,
     ids: Ids,
     cur: Track,
@@ -269,14 +275,51 @@ impl Hero {
             if pos.is_empty() {
                 return None;
             }
+            // Deduplicate identical skinned vertices (e.g. unindexed GLB exports)
+            // to shrink CPU skinning work and per-frame VBO uploads losslessly.
+            type VertexKey = ([u32; 8], [u8; 4], [u32; 4]);
+            let mut seen: std::collections::HashMap<VertexKey, u16> = std::collections::HashMap::new();
+            let (mut dpos, mut dnrm, mut duv, mut dids, mut dw) = (vec![], vec![], vec![], vec![], vec![]);
+            let mut remap = Vec::with_capacity(pos.len() / 3);
+            for v in 0..pos.len() / 3 {
+                let key = (
+                    [
+                        pos[v * 3].to_bits(),
+                        pos[v * 3 + 1].to_bits(),
+                        pos[v * 3 + 2].to_bits(),
+                        nrm[v * 3].to_bits(),
+                        nrm[v * 3 + 1].to_bits(),
+                        nrm[v * 3 + 2].to_bits(),
+                        uv[v * 2].to_bits(),
+                        uv[v * 2 + 1].to_bits(),
+                    ],
+                    [ids[v * 4], ids[v * 4 + 1], ids[v * 4 + 2], ids[v * 4 + 3]],
+                    [w[v * 4].to_bits(), w[v * 4 + 1].to_bits(), w[v * 4 + 2].to_bits(), w[v * 4 + 3].to_bits()],
+                );
+                let id = *seen.entry(key).or_insert_with(|| {
+                    let next = (dpos.len() / 3) as u16;
+                    dpos.extend_from_slice(&pos[v * 3..v * 3 + 3]);
+                    dnrm.extend_from_slice(&nrm[v * 3..v * 3 + 3]);
+                    duv.extend_from_slice(&uv[v * 2..v * 2 + 2]);
+                    dids.extend_from_slice(&ids[v * 4..v * 4 + 4]);
+                    dw.extend_from_slice(&w[v * 4..v * 4 + 4]);
+                    next
+                });
+                remap.push(id);
+            }
+            for i in &mut idx {
+                *i = remap[*i as usize];
+            }
+            let (pos, nrm, uv, ids, w) = (dpos, dnrm, duv, dids, dw);
+
             let ys = pos.chunks(3).map(|p| p[1]);
             let (foot, top) = ys.fold((f32::MAX, f32::MIN), |(a, b), y| (a.min(y), b.max(y)));
             let tex = tex?;
             ffi::SetTextureFilter(tex, ffi::TextureFilter::TEXTURE_FILTER_BILINEAR as i32);
             let ink_shells = crate::mesh::large_shells(&pos, &idx, (top - foot) * INK_MIN_PART);
             let ink_idx = crate::mesh::cluster(&pos, &ink_shells, (top - foot) / INK_CELLS);
-            let meshes = [0, 1].map(|_| crate::mesh::upload_skinned(&pos, &nrm, Some(&uv), &idx));
-            let ink = [0, 1].map(|_| crate::mesh::upload_skinned(&pos, &nrm, None, &ink_idx));
+            let meshes = std::array::from_fn(|_| crate::mesh::upload_skinned(&pos, &nrm, Some(&uv), &idx));
+            let ink = std::array::from_fn(|_| crate::mesh::upload_skinned(&pos, &nrm, None, &ink_idx));
             let bone_ids = ids;
             let bind_inv = (0..bones).map(|i| srt_inv(&*model.skeleton.bindPose.add(i))).collect();
             let names: Vec<String> = (0..count as usize).map(|i| cname(&(*anims.add(i)).name)).collect();
@@ -303,6 +346,8 @@ impl Hero {
                 bind_inv,
                 out_pos: pos.clone(),
                 out_nrm: nrm.clone(),
+                pose_buf: Vec::with_capacity(bones),
+                prev_buf: Vec::with_capacity(bones),
                 bind_pos: pos,
                 bind_nrm: nrm,
                 bone_ids,
@@ -334,8 +379,9 @@ impl Hero {
         self.anim(i).keyframeCount.max(1) as f32 / 60.0
     }
 
-    /// The pose of track `tr`: one transform per bone.
-    fn sample(&self, tr: &Track) -> Vec<Transform> {
+    /// Writes the pose of track `tr` into `out`: one transform per bone.
+    fn sample_into(&self, tr: &Track, out: &mut Vec<Transform>) {
+        out.clear();
         let a = self.anim(tr.anim);
         let n = a.keyframeCount.max(1) as usize;
         let f = (tr.t * 60.0).max(0.0);
@@ -344,7 +390,9 @@ impl Hero {
         unsafe {
             let p0 = *a.keyframePoses.add(i0);
             let p1 = *a.keyframePoses.add(i1);
-            (0..self.bones).map(|b| blend(&*p0.add(b), &*p1.add(b), k)).collect()
+            for b in 0..self.bones {
+                out.push(blend(&*p0.add(b), &*p1.add(b), k));
+            }
         }
     }
 
@@ -397,11 +445,16 @@ impl Hero {
 
     /// Works out the bone matrices for the current blend of tracks.
     fn pose(&mut self) {
-        let mut pose = self.sample(&self.cur);
+        let mut pose = std::mem::take(&mut self.pose_buf);
+        self.sample_into(&self.cur, &mut pose);
         if let Some((p, k)) = self.prev {
-            let old = self.sample(&p);
+            let mut old = std::mem::take(&mut self.prev_buf);
+            self.sample_into(&p, &mut old);
             let k = k * k * (3.0 - 2.0 * k);
-            pose = old.iter().zip(&pose).map(|(a, b)| blend(a, b, k)).collect();
+            for (dst, src) in pose.iter_mut().zip(&old) {
+                *dst = blend(src, dst, k);
+            }
+            self.prev_buf = old;
         }
         for (b, t) in pose.iter().enumerate() {
             self.joints[b] = [t.translation.x, t.translation.y, t.translation.z];
@@ -410,6 +463,7 @@ impl Hero {
                 self.palette[b * 4 + c] = [m[c * 4], m[c * 4 + 1], m[c * 4 + 2], m[c * 4 + 3]];
             }
         }
+        self.pose_buf = pose;
         self.skin();
     }
 
@@ -424,24 +478,43 @@ impl Hero {
         for v in 0..self.bind_pos.len() / 3 {
             let (x, y, z) = (self.bind_pos[v * 3], self.bind_pos[v * 3 + 1], self.bind_pos[v * 3 + 2]);
             let (nx, ny, nz) = (self.bind_nrm[v * 3], self.bind_nrm[v * 3 + 1], self.bind_nrm[v * 3 + 2]);
-            let (mut o, mut n) = ([0.0f32; 3], [0.0f32; 3]);
-            for k in 0..4 {
-                let w = self.wts[v * 4 + k];
-                if w == 0.0 {
-                    continue;
-                }
-                let b = self.bone_ids[v * 4 + k] as usize * 4;
+            let w0 = self.wts[v * 4];
+            let (o, n) = if w0 >= 0.999 {
+                let b = self.bone_ids[v * 4] as usize * 4;
                 let (c0, c1, c2, c3) = (p[b], p[b + 1], p[b + 2], p[b + 3]);
-                for r in 0..3 {
-                    o[r] += w * (c0[r] * x + c1[r] * y + c2[r] * z + c3[r]);
-                    n[r] += w * (c0[r] * nx + c1[r] * ny + c2[r] * nz);
+                (
+                    [
+                        c0[0] * x + c1[0] * y + c2[0] * z + c3[0],
+                        c0[1] * x + c1[1] * y + c2[1] * z + c3[1],
+                        c0[2] * x + c1[2] * y + c2[2] * z + c3[2],
+                    ],
+                    [
+                        c0[0] * nx + c1[0] * ny + c2[0] * nz,
+                        c0[1] * nx + c1[1] * ny + c2[1] * nz,
+                        c0[2] * nx + c1[2] * ny + c2[2] * nz,
+                    ],
+                )
+            } else {
+                let (mut o, mut n) = ([0.0f32; 3], [0.0f32; 3]);
+                for k in 0..4 {
+                    let w = self.wts[v * 4 + k];
+                    if w == 0.0 {
+                        continue;
+                    }
+                    let b = self.bone_ids[v * 4 + k] as usize * 4;
+                    let (c0, c1, c2, c3) = (p[b], p[b + 1], p[b + 2], p[b + 3]);
+                    for r in 0..3 {
+                        o[r] += w * (c0[r] * x + c1[r] * y + c2[r] * z + c3[r]);
+                        n[r] += w * (c0[r] * nx + c1[r] * ny + c2[r] * nz);
+                    }
                 }
-            }
+                (o, n)
+            };
             let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-6);
             self.out_pos[v * 3..v * 3 + 3].copy_from_slice(&o);
             self.out_nrm[v * 3..v * 3 + 3].copy_from_slice(&[n[0] / l, n[1] / l, n[2] / l]);
         }
-        self.buf ^= 1;
+        self.buf = (self.buf + 1) % HERO_BUFS;
         self.upload_pose(self.meshes[self.buf]);
         self.ink_dirty.set(true);
     }

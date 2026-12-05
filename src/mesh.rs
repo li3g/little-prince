@@ -746,7 +746,8 @@ fn grass_from(
             let t = any_perp(n).rotate(n, rng.range(0.0, TAU));
             let root = n * (height(n) - 0.01);
             let h = rng.range(size.0, size.1);
-            let w = h * rng.range(0.07, 0.13);
+            let width_scale = if crate::gl::handheld_lod() { 1.25 } else { 1.0 };
+            let w = h * rng.range(0.07, 0.13) * width_scale;
             let lean = t.cross(n) * (h * rng.range(-0.35, 0.35));
             let tip = root + n * h + lean;
             let phase = rng.f();
@@ -1010,6 +1011,8 @@ pub struct TileLayers {
     pub props: bool,
     pub flowers: bool,
     pub grass: bool,
+    pub ground_subdiv: u32,
+    pub coarse_subdiv: u32,
 }
 
 /// Builds the planet's tiles from unindexed layers in world space.
@@ -1019,17 +1022,19 @@ pub fn tiles(
     [ground, props, props_lo, flowers, grass]: [Builder; 5],
     coarse_ground: Builder,
     layers: TileLayers,
-) -> (Vec<Tile>, Vec<Group>) {
+) -> (Vec<Tile>, Vec<Group>, Vec<Group>) {
     let finder = CellFinder::new();
     // The ground splits along the faces it was built from, at both levels of
     // detail, so a group drawn coarse covers exactly the cells it replaces.
-    let coarse_ground = coarse_ground.by_face(COARSE_SUBDIV, 1);
-    let ground = ground.by_face(GROUND_SUBDIV, 2);
+    let super_ground = coarse_ground.clone().by_face(layers.coarse_subdiv, 0);
+    let coarse_ground = coarse_ground.by_face(layers.coarse_subdiv, 1);
+    let ground = ground.by_face(layers.ground_subdiv, 2);
     let mut cells = [props, props_lo, flowers, grass].map(|layer| layer.cells(&finder).into_iter());
     let mut ground = ground.into_iter();
     let mut out = Vec::with_capacity(finder.cells.len());
     let mut group_ground = vec![Builder::default(); finder.coarse.len()];
     let mut group_scenery = vec![Builder::default(); finder.coarse.len()];
+    let mut super_scenery = vec![Builder::default(); super_ground.len()];
     for (i, &dir) in finder.cells.iter().enumerate() {
         let g = ground.next().unwrap_or_default();
         let [p, l, d, s] = cells.each_mut().map(|layer| layer.next().unwrap());
@@ -1040,6 +1045,7 @@ pub fn tiles(
         group_ground[group].append(&g);
         if layers.props {
             group_scenery[group].append(&l);
+            super_scenery[group / 4].append(&l);
         }
         let ang = [&g, &p, &d, &s]
             .iter()
@@ -1110,7 +1116,17 @@ pub fn tiles(
             Group { mid: upload(mid), far: upload(c.with_skirt(0.6)) }
         })
         .collect();
-    (out, groups)
+    let super_groups = super_ground
+        .into_iter()
+        .zip(super_scenery)
+        .map(|(c, l)| {
+            let far = c.with_skirt(0.6);
+            let mut mid = far.clone();
+            mid.append(&l);
+            Group { mid: upload(mid), far: upload(far) }
+        })
+        .collect();
+    (out, groups, super_groups)
 }
 
 /// A cell built as separate meshes, one per level, for when its vertices
@@ -1172,16 +1188,18 @@ impl Kit {
         };
         const BALL: usize = 0;
         const COARSE_BALL: usize = 5;
+        let lod = crate::gl::handheld_lod();
+        let (cone_s, stub_s, tube_s, taper_s) = if lod { (7, 8, 6, 7) } else { (10, 12, 8, 10) };
         let shapes = [
             shape(&|b| ellipsoid(b, V3::ZERO, ax, 2, &|_| white, &no_sway, true)),
-            shape(&|b| frustum(b, V3::ZERO, up, 10, (0.0, 1.0, 1.0, 0.0), white, &no_sway, true)),
-            shape(&|b| frustum(b, V3::ZERO, up, 12, (0.0, 1.0, 1.0, 0.5), white, &no_sway, true)),
-            shape(&|b| frustum(b, V3::ZERO, up, 8, (0.0, 1.0, 1.0, 1.0), white, &no_sway, true)),
+            shape(&|b| frustum(b, V3::ZERO, up, cone_s, (0.0, 1.0, 1.0, 0.0), white, &no_sway, true)),
+            shape(&|b| frustum(b, V3::ZERO, up, stub_s, (0.0, 1.0, 1.0, 0.5), white, &no_sway, true)),
+            shape(&|b| frustum(b, V3::ZERO, up, tube_s, (0.0, 1.0, 1.0, 1.0), white, &no_sway, true)),
             shape(&|b| cuboid(b, V3::ZERO, ax, white)),
             // Small parts (eyes, buttons, hair, leaves) use the coarser ball.
             shape(&|b| ellipsoid(b, V3::ZERO, ax, 1, &|_| white, &no_sway, true)),
             // Limbs: a gently tapering, rounded-ended cylinder.
-            shape(&|b| frustum(b, V3::ZERO, up, 10, (0.0, 1.0, 1.0, 0.8), white, &no_sway, true)),
+            shape(&|b| frustum(b, V3::ZERO, up, taper_s, (0.0, 1.0, 1.0, 0.8), white, &no_sway, true)),
         ];
         let mut singles = Vec::new();
         let mut rigs = Vec::new();
@@ -1194,7 +1212,7 @@ impl Kit {
             rigs.push(Rig { single: unsafe { *single.vboId }, mesh: batch, per, per_tris, coarse: None });
             singles.push(single);
         }
-        rigs[BALL].coarse = Some((COARSE_BALL, 0.05));
+        rigs[BALL].coarse = Some((COARSE_BALL, if lod { 0.12 } else { 0.05 }));
         Kit {
             ball: singles[BALL],
             cone: singles[1],

@@ -20,9 +20,8 @@ const LINK: Color = rgb(0xA8DCFF);
 const GOLD: Color = rgb(0xF6C744);
 const PANEL: Color = rgb(0x1C1830);
 
-pub(crate) fn rrect(x: f32, y: f32, w: f32, h: f32, r: f32, c: Color) {
-    let rn = (r * 2.0 / w.min(h)).min(1.0);
-    unsafe { ffi::DrawRectangleRounded(Rectangle { x, y, width: w, height: h }, rn, 8, c) };
+pub(crate) fn rrect(f: &Fonts, x: f32, y: f32, w: f32, h: f32, r: f32, c: Color) {
+    f.rect(x, y, w, h, r, c);
 }
 
 fn ease_back(t: f32) -> f32 {
@@ -31,92 +30,154 @@ fn ease_back(t: f32) -> f32 {
     1.0 + c3 * (t - 1.0).powi(3) + c1 * (t - 1.0).powi(2)
 }
 
-/// The slow-changing parts of the HUD (the prompt bar and the stats panel),
-/// drawn into a texture four times a second instead of every frame: each
-/// text and shape switch flushes raylib's batch, which costs milliseconds on
-/// the handheld's GPU driver.
+/// The slow-changing parts of the HUD cached in two compact textures instead
+/// of a full-screen 1024×768 render target:
+/// - `bar`: 640×56 bottom prompt bar, redrawn only when `(fx_level, lang)` changes.
+/// - `stats`: 230×108 performance box, allocated and redrawn 4×/sec only while shown.
 struct Cache {
-    rt: RenderTexture2D,
-    key: (u8, bool, bool, bool),
-    at: f32,
+    k: f32,
+    bar: Option<RenderTexture2D>,
+    bar_key: Option<(u8, bool)>,
+    stats: Option<RenderTexture2D>,
+    stats_key: Option<(u8, bool)>,
+    stats_at: f32,
+    credit: Option<RenderTexture2D>,
+    credit_lang: Option<bool>,
+    credit_h: f32,
 }
+
+type WrapKey = (String, u32, u32, u32);
+type WrapEntry = (WrapKey, Vec<String>);
 
 thread_local! {
     static CACHE: RefCell<Option<Cache>> = const { RefCell::new(None) };
+    static WRAP_CACHE: RefCell<Vec<WrapEntry>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Refreshes the cached layer; call outside any drawing mode, `k` being the
+fn render_cached(rt: RenderTexture2D, k: f32, ox: f32, oy: f32, draw: impl FnOnce()) {
+    unsafe {
+        ffi::BeginTextureMode(rt);
+        ffi::ClearBackground(Color { r: 0, g: 0, b: 0, a: 0 });
+        ffi::BeginMode2D(Camera2D {
+            offset: Vector2 { x: -ox * k, y: -oy * k },
+            target: Vector2 { x: 0.0, y: 0.0 },
+            rotation: 0.0,
+            zoom: k,
+        });
+        // Keep the texture premultiplied, so it composites like the live HUD.
+        ffi::rlSetBlendFactorsSeparate(0x0302, 0x0303, 1, 0x0303, 0x8006, 0x8006);
+        ffi::BeginBlendMode(ffi::BlendMode::BLEND_CUSTOM_SEPARATE as i32);
+    }
+    draw();
+    unsafe {
+        ffi::EndBlendMode();
+        ffi::EndMode2D();
+        ffi::EndTextureMode();
+    }
+}
+
+/// Refreshes the cached layers; call outside any drawing mode, `k` being the
 /// canvas zoom.
 pub fn prepare(app: &App, k: f32) {
     if crate::prof::skip("hudcache") {
         return;
     }
-    let (w, h) = ((640.0 * k).round() as i32, (480.0 * k).round() as i32);
-    let key = (app.fx_level, app.show_stats, app.lang == Lang::Zh, app.mode == Mode::Title);
+    let key = (app.fx_level, app.lang == Lang::Zh);
     CACHE.with(|c| {
         let mut c = c.borrow_mut();
-        if c.as_ref().is_some_and(|c| c.rt.texture.width != w || c.rt.texture.height != h) {
+        if c.as_ref().is_some_and(|c| (c.k - k).abs() > 0.005) {
             if let Some(old) = c.take() {
-                unsafe { ffi::UnloadRenderTexture(old.rt) };
+                unsafe {
+                    if let Some(rt) = old.bar {
+                        ffi::UnloadRenderTexture(rt);
+                    }
+                    if let Some(rt) = old.stats {
+                        ffi::UnloadRenderTexture(rt);
+                    }
+                    if let Some(rt) = old.credit {
+                        ffi::UnloadRenderTexture(rt);
+                    }
+                }
             }
         }
-        let cache = c.get_or_insert_with(|| Cache { rt: unsafe { ffi::LoadRenderTexture(w, h) }, key, at: -1.0 });
-        if cache.key == key && app.clock - cache.at < 0.25 && cache.at >= 0.0 {
-            return;
+        let cache = c.get_or_insert_with(|| Cache {
+            k,
+            bar: None,
+            bar_key: None,
+            stats: None,
+            stats_key: None,
+            stats_at: -1.0,
+            credit: None,
+            credit_lang: None,
+            credit_h: 0.0,
+        });
+        if app.mode == Mode::Title && cache.credit_lang != Some(key.1) {
+            let note = wrap(&app.fonts, s(T::TestNote, app.lang), 15.0, 592.0);
+            let h = 80.0 + note.len() as f32 * 19.0;
+            let (pw, ph) = ((616.0 * k).round() as i32, (h * k).round() as i32);
+            if cache.credit.is_some_and(|rt| rt.texture.width != pw || rt.texture.height != ph) {
+                if let Some(old) = cache.credit.take() {
+                    unsafe { ffi::UnloadRenderTexture(old) };
+                }
+            }
+            let rt = *cache.credit.get_or_insert_with(|| unsafe { ffi::LoadRenderTexture(pw, ph) });
+            cache.credit_lang = Some(key.1);
+            cache.credit_h = h;
+            let top = 476.0 - h;
+            render_cached(rt, k, 12.0, top, || draw_credit(app, &note, top, h, 1.0));
         }
-        cache.key = key;
-        cache.at = app.clock;
-        unsafe {
-            ffi::BeginTextureMode(cache.rt);
-            ffi::ClearBackground(Color { r: 0, g: 0, b: 0, a: 0 });
-            ffi::BeginMode2D(Camera2D {
-                offset: Vector2 { x: 0.0, y: 0.0 },
-                target: Vector2 { x: 0.0, y: 0.0 },
-                rotation: 0.0,
-                zoom: k,
+        if app.mode != Mode::Title && cache.bar_key != Some(key) {
+            let rt = *cache.bar.get_or_insert_with(|| unsafe {
+                ffi::LoadRenderTexture((640.0 * k).round() as i32, (56.0 * k).round() as i32)
             });
-            // Keep the texture premultiplied, so it composites like the live HUD.
-            ffi::rlSetBlendFactorsSeparate(0x0302, 0x0303, 1, 0x0303, 0x8006, 0x8006);
-            ffi::BeginBlendMode(ffi::BlendMode::BLEND_CUSTOM_SEPARATE as i32);
+            cache.bar_key = Some(key);
+            render_cached(rt, k, 0.0, 424.0, || bar(app));
         }
-        if app.mode != Mode::Title {
-            bar(app);
-        }
-        if app.show_stats {
-            stats(app);
-        }
-        unsafe {
-            ffi::EndBlendMode();
-            ffi::EndMode2D();
-            ffi::EndTextureMode();
+        if app.show_stats
+            && (cache.stats_key != Some(key) || app.clock - cache.stats_at >= 0.25 || cache.stats_at < 0.0)
+        {
+            let rt = *cache.stats.get_or_insert_with(|| unsafe {
+                ffi::LoadRenderTexture((230.0 * k).round() as i32, (108.0 * k).round() as i32)
+            });
+            cache.stats_key = Some(key);
+            cache.stats_at = app.clock;
+            render_cached(rt, k, 4.0, 4.0, || stats(app));
         }
     });
 }
 
-fn blit_cache(panel: bool) {
+fn blit_cache(show_bar: bool, show_panel: bool) {
     CACHE.with(|c| {
         if let Some(c) = c.borrow().as_ref() {
-            let t = c.rt.texture;
-            // Only the parts that hold something, not the whole screen: blending
-            // a full-screen quad costs the handheld's GPU several milliseconds.
-            let k = t.width as f32 / 640.0;
-            let mut parts = vec![(0.0f32, 424.0f32, 640.0f32, 56.0f32)];
-            if c.key.1 && panel {
-                parts.push((4.0, 4.0, 230.0, 108.0));
-            }
             unsafe {
                 ffi::BeginBlendMode(ffi::BlendMode::BLEND_ALPHA_PREMULTIPLY as i32);
-                for (x, y, w, h) in parts {
-                    // The texture is upside down: rows are counted from the bottom.
-                    let src = Rectangle { x: x * k, y: (480.0 - y - h) * k, width: w * k, height: -h * k };
-                    ffi::DrawTexturePro(
-                        t,
-                        src,
-                        Rectangle { x, y, width: w, height: h },
-                        Vector2 { x: 0.0, y: 0.0 },
-                        0.0,
-                        rgb(0xFFFFFF),
-                    );
+                if show_bar {
+                    if let Some(rt) = c.bar {
+                        let t = rt.texture;
+                        let src = Rectangle { x: 0.0, y: 0.0, width: t.width as f32, height: -(t.height as f32) };
+                        ffi::DrawTexturePro(
+                            t,
+                            src,
+                            Rectangle { x: 0.0, y: 424.0, width: 640.0, height: 56.0 },
+                            Vector2 { x: 0.0, y: 0.0 },
+                            0.0,
+                            rgb(0xFFFFFF),
+                        );
+                    }
+                }
+                if show_panel {
+                    if let Some(rt) = c.stats {
+                        let t = rt.texture;
+                        let src = Rectangle { x: 0.0, y: 0.0, width: t.width as f32, height: -(t.height as f32) };
+                        ffi::DrawTexturePro(
+                            t,
+                            src,
+                            Rectangle { x: 4.0, y: 4.0, width: 230.0, height: 108.0 },
+                            Vector2 { x: 0.0, y: 0.0 },
+                            0.0,
+                            rgb(0xFFFFFF),
+                        );
+                    }
                 }
                 ffi::EndBlendMode();
             }
@@ -137,7 +198,7 @@ pub fn draw(app: &App) {
     // The ending hides the prompt bar and the panel too.
     if !crate::prof::skip("hudcache") && !covered && app.ending.is_none() {
         // A menu panel hides the performance panel rather than half covering it.
-        blit_cache(app.menu.is_none());
+        blit_cache(app.mode != Mode::Title, app.show_stats && app.menu.is_none());
     }
     if let Some(m) = &app.menu {
         if book::is_book(m.top().0) {
@@ -163,16 +224,51 @@ fn title(app: &App) {
         let pulse = 0.6 + 0.4 * (app.t * 3.2).sin();
         let label = s(T::PressStart, l);
         let w = f.measure(label, 20.0, Weight::Text) + 44.0;
-        rrect(320.0 - w / 2.0, 318.0, w, 34.0, 17.0, rgba(PANEL, 0.35 * pulse + 0.3));
+        rrect(f, 320.0 - w / 2.0, 318.0, w, 34.0, 17.0, rgba(PANEL, 0.35 * pulse + 0.3));
         f.middle(label, 320.0, 335.0, 20.0, rgba(CREAM, 0.3 * pulse + 0.7), Align::Center, Weight::Text);
     }
 
     // Where this comes from stays on the title screen.
     let a = smooth((t - 0.5) / 0.8);
-    let note = wrap(f, s(T::TestNote, l), 15.0, 592.0);
-    let h = 80.0 + note.len() as f32 * 19.0;
-    let top = 476.0 - h;
-    rrect(12.0, top, 616.0, h, 12.0, rgba(PANEL, 0.72 * a));
+    if a > 0.005 {
+        let blitted = !crate::prof::skip("hudcache")
+            && CACHE.with(|c| {
+                let Some(c) = c.borrow().as_ref().and_then(|c| c.credit.map(|rt| (rt, c.credit_h))) else {
+                    return false;
+                };
+                let (rt, h) = c;
+                let tex = rt.texture;
+                let v = (a * 255.0).round() as u8;
+                unsafe {
+                    ffi::BeginBlendMode(ffi::BlendMode::BLEND_ALPHA_PREMULTIPLY as i32);
+                    ffi::DrawTexturePro(
+                        tex,
+                        Rectangle { x: 0.0, y: 0.0, width: tex.width as f32, height: -(tex.height as f32) },
+                        Rectangle { x: 12.0, y: 476.0 - h, width: 616.0, height: h },
+                        Vector2 { x: 0.0, y: 0.0 },
+                        0.0,
+                        Color { r: v, g: v, b: v, a: v },
+                    );
+                    ffi::EndBlendMode();
+                }
+                true
+            });
+        if !blitted {
+            let note = wrap(f, s(T::TestNote, l), 15.0, 592.0);
+            let h = 80.0 + note.len() as f32 * 19.0;
+            draw_credit(app, &note, 476.0 - h, h, a);
+        }
+    }
+    let label = format!("Start · {}", s(T::Settings, l));
+    let w = f.measure(&label, 15.0, Weight::Text) + 26.0;
+    rrect(f, 632.0 - w, 8.0, w, 28.0, 14.0, rgba(PANEL, 0.55));
+    f.middle(&label, 619.0, 22.0, 15.0, rgba(CREAM, 0.9), Align::Right, Weight::Text);
+}
+
+fn draw_credit(app: &App, note: &[String], top: f32, h: f32, a: f32) {
+    let f = &app.fonts;
+    let l = app.lang;
+    rrect(f, 12.0, top, 616.0, h, 12.0, rgba(PANEL, 0.72 * a));
     f.shadowed(s(T::Credit, l), 320.0, top + 8.0, 16.0, rgba(CREAM, a), Align::Center, Weight::Text);
     f.shadowed(s(T::CreditUrl, l), 320.0, top + 29.0, 16.0, rgba(LINK, a), Align::Center, Weight::Text);
     f.shadowed(s(T::Book, l), 320.0, top + 51.0, 15.0, rgba(SOFT, a), Align::Center, Weight::Text);
@@ -180,10 +276,6 @@ fn title(app: &App) {
         let y = top + 71.0 + i as f32 * 19.0;
         f.shadowed(line, 320.0, y, 15.0, rgba(SOFT, a * 0.9), Align::Center, Weight::Text);
     }
-    let label = format!("Start · {}", s(T::Settings, l));
-    let w = f.measure(&label, 15.0, Weight::Text) + 26.0;
-    rrect(632.0 - w, 8.0, w, 28.0, 14.0, rgba(PANEL, 0.55));
-    f.middle(&label, 619.0, 22.0, 15.0, rgba(CREAM, 0.9), Align::Right, Weight::Text);
 }
 
 /// Lines of text over the scene on a soft dark pill, centred from `y`, for
@@ -191,7 +283,7 @@ fn title(app: &App) {
 fn backed(f: &Fonts, lines: &[String], y: f32, size: f32, step: f32, color: Color) {
     let w = lines.iter().map(|t| f.measure(t, size, Weight::Text)).fold(0.0, f32::max) + 32.0;
     let h = lines.len() as f32 * step + 12.0 - (step - size);
-    rrect(320.0 - w / 2.0, y - 6.0, w, h, (h / 2.0).min(14.0), rgba(PANEL, 0.5 * color.a as f32 / 255.0));
+    rrect(f, 320.0 - w / 2.0, y - 6.0, w, h, (h / 2.0).min(14.0), rgba(PANEL, 0.5 * color.a as f32 / 255.0));
     for (i, line) in lines.iter().enumerate() {
         f.shadowed(line, 320.0, y + i as f32 * step, size, color, Align::Center, Weight::Text);
     }
@@ -228,23 +320,23 @@ fn play(app: &App) {
     if app.mode == Mode::Play && !app.autoplay && app.dialog.is_none() && app.menu.is_none() && app.near_speaker() {
         let label = format!("A  {}", s(T::Talk, l));
         let w = f.measure(&label, 20.0, Weight::Text) + 40.0;
-        rrect(320.0 - w / 2.0, 384.0, w, 36.0, 18.0, rgba(PANEL, 0.75));
+        rrect(f, 320.0 - w / 2.0, 384.0, w, 36.0, 18.0, rgba(PANEL, 0.75));
         f.middle(&label, 320.0, 402.0, 20.0, CREAM, Align::Center, Weight::Text);
     }
     if app.autoplay {
         let a = 0.55 + 0.45 * (app.t * 2.5).sin();
         let text = s(T::Autoplay, l);
         let pw = f.measure(text, 15.0, Weight::Text) + 26.0;
-        rrect(632.0 - pw, 48.0, pw, 28.0, 14.0, rgba(PANEL, 0.6));
+        rrect(f, 632.0 - pw, 48.0, pw, 28.0, 14.0, rgba(PANEL, 0.6));
         f.middle(text, 619.0, 62.0, 15.0, rgba(CREAM, 0.35 * a + 0.65), Align::Right, Weight::Text);
     } else if app.slot.is_some() && app.mode != Mode::Title && app.menu.is_none() {
         // The stardust carried, under the task.
         let text = format!("{} {}", s(T::Stardust, l), app.journey.stardust);
         let pw = f.measure(&text, 17.0, Weight::Text) + 40.0;
-        rrect(632.0 - pw, 48.0, pw, 30.0, 15.0, rgba(PANEL, 0.72));
+        rrect(f, 632.0 - pw, 48.0, pw, 30.0, 15.0, rgba(PANEL, 0.72));
         let at = Vector2 { x: 632.0 - pw + 16.0, y: 63.0 };
+        f.circle_gradient(at.x, at.y, 9.0, rgba(rgb(0xFFD36E), 0.6), rgba(rgb(0xFFD36E), 0.0));
         unsafe {
-            ffi::DrawCircleGradient(at, 9.0, rgba(rgb(0xFFD36E), 0.6), rgba(rgb(0xFFD36E), 0.0));
             ffi::DrawPoly(at, 4, 4.5, app.t * 50.0, rgb(0xFFF4C8));
         }
         f.middle(&text, 619.0, 63.0, 17.0, CREAM, Align::Right, Weight::Text);
@@ -259,7 +351,7 @@ fn play(app: &App) {
         let text = format!("{} · {}", s(T::AchievementGot, l), s(achieve::ALL[i].name, l));
         let w = f.measure(&text, 17.0, Weight::Text) + 58.0;
         let ty = y - (1.0 - a) * 10.0;
-        rrect(320.0 - w / 2.0, ty, w, 36.0, 18.0, rgba(PANEL, 0.85 * a));
+        rrect(f, 320.0 - w / 2.0, ty, w, 36.0, 18.0, rgba(PANEL, 0.85 * a));
         unsafe {
             ffi::DrawPoly(Vector2 { x: 320.0 - w / 2.0 + 21.0, y: ty + 18.0 }, 5, 8.5, app.t * 60.0, rgba(GOLD, a));
         }
@@ -286,15 +378,29 @@ fn score(app: &App, w: &World) {
     let text = progress(w, l);
     let pop = w.pop * w.pop;
     let base = if w.needs.iter().filter(|n| **n > 0).count() > 1 { 17.0 } else { 20.0 };
-    let size = base * (1.0 + 0.3 * pop);
-    let tw = f.measure(&text, size, Weight::Text);
+    // Keep the font size fixed and GPU-scale during the pop so FreeType never
+    // rebuilds CJK font atlases mid-gameplay.
+    let scale = 1.0 + 0.3 * pop;
+    let tw = f.measure(&text, base, Weight::Text) * scale;
     let pw = tw + 40.0;
     let h = 34.0 * (1.0 + 0.2 * pop);
-    rrect(632.0 - pw, 8.0, pw, h, h / 2.0, rgba(PANEL, 0.72));
+    rrect(f, 632.0 - pw, 8.0, pw, h, h / 2.0, rgba(PANEL, 0.72));
     unsafe {
         ffi::DrawPoly(Vector2 { x: 632.0 - pw + 16.0, y: 8.0 + h / 2.0 }, 5, 8.0 + pop * 3.0, app.t * 40.0, GOLD);
     }
-    f.middle(&text, 632.0 - 13.0, 8.0 + h / 2.0, size, CREAM, Align::Right, Weight::Text);
+    if pop > 0.005 {
+        let (ax, ay) = (632.0 - 13.0, 8.0 + h / 2.0);
+        unsafe {
+            ffi::rlPushMatrix();
+            ffi::rlTranslatef(ax, ay, 0.0);
+            ffi::rlScalef(scale, scale, 1.0);
+            ffi::rlTranslatef(-ax, -ay, 0.0);
+        }
+        f.middle(&text, ax, ay, base, CREAM, Align::Right, Weight::Text);
+        unsafe { ffi::rlPopMatrix() };
+    } else {
+        f.middle(&text, 632.0 - 13.0, 8.0 + h / 2.0, base, CREAM, Align::Right, Weight::Text);
+    }
 }
 
 /// The ending over the scene: dark bars at the top and bottom, and the
@@ -358,9 +464,9 @@ fn bar(app: &App) {
     let total: f32 = widths.iter().map(|(b, a)| b + 5.0 + a).sum::<f32>() + 12.0 * (items.len() as f32 - 1.0);
     let mut x = 320.0 - total / 2.0;
     let y = 462.0;
-    rrect(x - 10.0, y - 15.0, total + 20.0, 30.0, 15.0, rgba(PANEL, 0.7));
+    rrect(f, x - 10.0, y - 15.0, total + 20.0, 30.0, 15.0, rgba(PANEL, 0.7));
     for ((b, a), (bw, aw)) in items.iter().zip(&widths) {
-        rrect(x, y - 11.0, *bw, 22.0, 11.0, rgba(CREAM, 0.92));
+        rrect(f, x, y - 11.0, *bw, 22.0, 11.0, rgba(CREAM, 0.92));
         f.middle(b, x + bw / 2.0, y, size, PANEL, Align::Center, Weight::Text);
         x += bw + 5.0;
         f.middle(a, x, y, size, CREAM, Align::Left, Weight::Text);
@@ -462,7 +568,7 @@ fn menu(app: &App, m: &Menu) {
     let h = 60.0 + rows.len() as f32 * row_h + 50.0;
     let (x, y) = (320.0 - w / 2.0, (240.0 - h / 2.0).max(8.0));
     unsafe { ffi::DrawRectangle(0, 0, 640, 480, rgba(PANEL, 0.45)) };
-    rrect(x, y, w, h, 14.0, rgba(PANEL, 0.94));
+    rrect(f, x, y, w, h, 14.0, rgba(PANEL, 0.94));
     f.text(s(title, l), 320.0, y + 16.0, 22.0, CREAM, Align::Center);
     let selectable = page != Page::Statistics;
     for (i, (a, b)) in rows.iter().enumerate() {
@@ -470,7 +576,7 @@ fn menu(app: &App, m: &Menu) {
         let cy = ry - 2.0 + (row_h - 4.0) / 2.0;
         let chosen = selectable && i == sel;
         if chosen {
-            rrect(x + 12.0, ry - 2.0, w - 24.0, row_h - 4.0, 8.0, rgba(GOLD, 0.28));
+            rrect(f, x + 12.0, ry - 2.0, w - 24.0, row_h - 4.0, 8.0, rgba(GOLD, 0.28));
         }
         let col = if chosen { rgb(0xFFFFFF) } else { CREAM };
         match page {
@@ -496,7 +602,19 @@ const NO_END: &str = "（《「『“‘";
 /// Breaks `text` into lines no wider than `width`: at spaces, or between
 /// any two Chinese characters, keeping punctuation off the start of a line.
 pub(crate) fn wrap(f: &Fonts, text: &str, size: f32, width: f32) -> Vec<String> {
-    wrap_by(text, width, |t| f.measure(t, size, Weight::Text))
+    let key = (f.dpi_key(), size.to_bits(), width.to_bits());
+    WRAP_CACHE.with(|c| {
+        if let Some((_, lines)) = c.borrow().iter().find(|((t, d, s, w), _)| (*d, *s, *w) == key && t == text) {
+            return lines.clone();
+        }
+        let lines = wrap_by(text, width, |t| f.measure(t, size, Weight::Text));
+        let mut cache = c.borrow_mut();
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.push(((text.to_string(), key.0, key.1, key.2), lines.clone()));
+        lines
+    })
 }
 
 fn wrap_by(text: &str, width: f32, measure: impl Fn(&str) -> f32) -> Vec<String> {
@@ -537,7 +655,7 @@ fn dialog(app: &App, d: &Dialog) {
     let lines = wrap(f, s(*t, l), 22.0, w - 48.0);
     let h = 80.0 + lines.len() as f32 * 32.0;
     let y = 420.0 - h;
-    rrect(x, y, w, h, 14.0, rgba(PANEL, 0.92));
+    rrect(f, x, y, w, h, 14.0, rgba(PANEL, 0.92));
     f.text(s(d.speaker, l), x + 24.0, y + 13.0, 18.0, GOLD, Align::Left);
     let mut left = d.shown as usize;
     for (i, line) in lines.iter().enumerate() {
@@ -573,7 +691,7 @@ fn stats(app: &App) {
         }
     };
     let (x, y) = (8.0, 8.0);
-    rrect(x, y, 222.0, 100.0, 8.0, rgba(PANEL, 0.62));
+    rrect(f, x, y, 222.0, 100.0, 8.0, rgba(PANEL, 0.62));
     let w = f.text(&format!("{fps:.0}"), x + 9.0, y + 4.0, 20.0, good(fps), Align::Left);
     f.text("FPS", x + 12.0 + w, y + 11.0, 11.0, SOFT, Align::Left);
     f.text(&format!("{ms:.1} ms"), x + 82.0, y + 11.0, 11.0, SOFT, Align::Left);
