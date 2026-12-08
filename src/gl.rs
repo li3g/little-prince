@@ -14,16 +14,14 @@ use raylib_sys::{self as ffi, Color, Material, Matrix, Mesh, RenderTexture2D, Sh
 use std::cell::{Cell, RefCell};
 use std::ffi::CString;
 
-const GLES: bool = cfg!(feature = "gizlet-os");
-
-/// Whether handheld LOD budgets are active: on by default on Gizlet OS,
-/// overridable on any target via `LITTLEPRINCE_LOD=1` / `0`.
+/// Whether handheld LOD budgets are active: on by default on Gizlet OS and in
+/// the browser (WebGL), overridable on any target via `LITTLEPRINCE_LOD=1` / `0`.
 pub fn handheld_lod() -> bool {
     static LOD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *LOD.get_or_init(|| match std::env::var("LITTLEPRINCE_LOD").as_deref() {
         Ok("1") => true,
         Ok("0") => false,
-        _ => GLES,
+        _ => cfg!(any(feature = "gizlet-os", target_os = "emscripten")),
     })
 }
 
@@ -67,18 +65,20 @@ fn source(vertex: bool, body: &str) -> CString {
     // The shaders are written in GLSL ES 1.00 style. They are compiled as the
     // language of the context raylib made, because a program cannot mix
     // versions, and raylib's own default shaders (paired with ours in the
-    // full-screen passes) follow its context: ES 2, ES 3 or desktop GL 3.3.
-    let es3 = unsafe { ffi::rlGetVersion() } == ffi::rlGlVersion::RL_OPENGL_ES_30 as i32;
-    let head = match (GLES, es3, vertex) {
-        (true, false, true) => "#version 100\n",
-        (true, false, false) => "#version 100\nprecision mediump float;\n#define FRAG gl_FragColor\n",
-        (true, true, true) => "#version 300 es\n#define attribute in\n#define varying out\n#define texture2D texture\n",
-        (true, true, false) => concat!(
+    // full-screen passes) follow its context: ES 2 / WebGL 1, ES 3 or desktop GL 3.3.
+    let ver = unsafe { ffi::rlGetVersion() };
+    let es2 = ver == ffi::rlGlVersion::RL_OPENGL_ES_20 as i32;
+    let es3 = ver == ffi::rlGlVersion::RL_OPENGL_ES_30 as i32;
+    let head = match (es2, es3, vertex) {
+        (true, _, true) => "#version 100\n",
+        (true, _, false) => "#version 100\nprecision mediump float;\n#define FRAG gl_FragColor\n",
+        (_, true, true) => "#version 300 es\n#define attribute in\n#define varying out\n#define texture2D texture\n",
+        (_, true, false) => concat!(
             "#version 300 es\nprecision mediump float;\n#define varying in\n#define texture2D texture\n",
             "out vec4 fragOut;\n#define FRAG fragOut\n"
         ),
-        (false, _, true) => "#version 330\n#define attribute in\n#define varying out\n#define texture2D texture\n",
-        (false, _, false) => {
+        (false, false, true) => "#version 330\n#define attribute in\n#define varying out\n#define texture2D texture\n",
+        (false, false, false) => {
             "#version 330\n#define varying in\n#define texture2D texture\nout vec4 fragOut;\n#define FRAG fragOut\n"
         }
     };
@@ -279,15 +279,19 @@ void main() {
 /// an affine matrix), colour and glow from `bones`, so up to RIG_N parts of
 /// one shape draw in a single call. On the handheld's GPU driver each draw
 /// call costs about 0.15 ms, so this turns some 200 draws into about 12.
+/// WebGL 1 only guarantees 128 vertex uniform vectors, so the browser build
+/// batches 30 parts (120 vec4s + mvp + width = 125 <= 128).
+#[cfg(target_os = "emscripten")]
+pub const RIG_N: usize = 30;
+#[cfg(not(target_os = "emscripten"))]
 pub const RIG_N: usize = 64;
 
-const RIG_HEAD: &str = r#"
-attribute vec3 vertexPosition;
-attribute vec3 vertexNormal;
-attribute vec2 vertexTexCoord;
-uniform mat4 mvp;
-uniform vec4 bones[256];
-"#;
+fn rig_head() -> String {
+    format!(
+        "attribute vec3 vertexPosition;\nattribute vec3 vertexNormal;\nattribute vec2 vertexTexCoord;\nuniform mat4 mvp;\nuniform vec4 bones[{}];\n",
+        RIG_N * 4
+    )
+}
 
 const RIG_VS: &str = r#"
 varying vec3 vN;
@@ -733,8 +737,9 @@ impl Gl {
         let outline = load(Some(&format!("{OUTLINE_GLSL}{OUTLINE_VS}")), OUTLINE_FS);
         let litv = load(Some(&format!("{LIGHTING_GLSL}{LITV_VS}")), LITV_FS);
         let skin = load(Some(SKIN_VS), &format!("{LIGHTING_GLSL}{SKIN_FS}"));
-        let rig = load(Some(&format!("{RIG_HEAD}{RIG_VS}")), &format!("{LIGHTING_GLSL}{RIG_FS}"));
-        let rig_outline = load(Some(&format!("{OUTLINE_GLSL}{RIG_HEAD}{RIG_OUTLINE_VS}")), OUTLINE_FS);
+        let rig_head = rig_head();
+        let rig = load(Some(&format!("{rig_head}{RIG_VS}")), &format!("{LIGHTING_GLSL}{RIG_FS}"));
+        let rig_outline = load(Some(&format!("{OUTLINE_GLSL}{rig_head}{RIG_OUTLINE_VS}")), OUTLINE_FS);
         let composite_fs = if handheld_lod() {
             format!("#define WARP_TAPS 3\n#define WARP_STEP 0.08\n{COMPOSITE_FS}")
         } else {
@@ -867,7 +872,8 @@ impl Gl {
     /// Whether the 3D scene can be drawn straight to a 640×480 screen,
     /// skipping the scene texture and the full-screen copy out of it.
     pub fn direct(&self, level: u8) -> bool {
-        level < 2
+        !cfg!(target_os = "emscripten")
+            && level < 2
             && self.scene.texture.width == W
             && unsafe { ffi::GetRenderWidth() == W && ffi::GetRenderHeight() == H }
     }

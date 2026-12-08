@@ -10,6 +10,7 @@
 # - x86_64-pc-windows-msvc: Windows with Visual Studio's C++ tools, CMake and LLVM (libclang),
 #   from Git Bash.
 # - aarch64-apple-darwin, x86_64-apple-darwin: macOS, CMake and the Rust targets.
+# - wasm32-unknown-emscripten: Emscripten 7.0.1 (emsdk_env.sh active) and the Rust target.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
@@ -38,6 +39,9 @@ for target in "$@"; do
         aarch64-apple-darwin | x86_64-apple-darwin)
             [ "$host" = Darwin ] || fail "$target packages build only on macOS"
             ;;
+        wasm32-unknown-emscripten)
+            : "${EMSDK:?Activate Emscripten 7.0.1 with emsdk_env.sh first}"
+            ;;
         *) fail "gizlet.toml declares no package for $target" ;;
     esac
 done
@@ -45,6 +49,15 @@ done
 version=$("$python" -c 'import tomllib; print(tomllib.load(open("gizlet.toml", "rb"))["version"], end="")')
 
 for target in "$@"; do
+    out=dist/littleprince-$target
+    if [ "$target" = wasm32-unknown-emscripten ]; then
+        GIZLET_APP_VERSION="$version" bash scripts/web.sh
+        rm -rf "$out"
+        mkdir -p "$out"
+        cp -R dist/web/. "$out/"
+        "$python" scripts/pack.py "$out" "$target"
+        continue
+    fi
     exe=littleprince
     if [ "$target" = aarch64-unknown-linux-gnu ]; then
         # bindgen reads raylib.h for the device: give it zig's glibc headers.
@@ -61,7 +74,6 @@ for target in "$@"; do
         GIZLET_APP_VERSION="$version" cargo build --release --locked --target "$target"
     fi
 
-    out=dist/littleprince-$target
     rm -rf "$out"
     mkdir -p "$out/bin" "$out/licenses" "$out/assets/hero" "$out/assets/npc"
     cp "$target_dir/$target/release/$exe" "$out/bin/$exe"

@@ -209,11 +209,11 @@ impl App {
             .ok()
             .and_then(|v| v.parse().ok())
             .or(settings.fx)
-            .unwrap_or(if cfg!(feature = "gizlet-os") { 1 } else { 2 })
+            .unwrap_or(if cfg!(any(feature = "gizlet-os", target_os = "emscripten")) { 1 } else { 2 })
             .min(2);
         let show_stats = match std::env::var("LITTLEPRINCE_STATS") {
             Ok(v) => v != "0",
-            Err(_) => settings.stats.unwrap_or(true),
+            Err(_) => settings.stats.unwrap_or(!cfg!(target_os = "emscripten")),
         };
         let mut snd = Sounds::new(audio);
         snd.volume = settings.volume as f32 / 10.0;
@@ -232,7 +232,7 @@ impl App {
         player.teleport(w.spawn, any_perp(w.spawn), w.surface(w.spawn), 0.0);
         let cam_fwd = player.face;
         let p = player.feet();
-        let default_scale = if gl::handheld_lod() && zoom > 1.05 { 0.70 } else { 1.0 };
+        let default_scale = if cfg!(feature = "gizlet-os") && gl::handheld_lod() && zoom > 1.05 { 0.70 } else { 1.0 };
         let gl =
             Gl::new(std::env::var("LITTLEPRINCE_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(default_scale));
         let kit = Kit::new();
@@ -293,6 +293,37 @@ impl App {
             toast_t: 0.0,
             free_t: 99.0,
         }
+    }
+
+    /// Screen name and pause flag reported to the browser shell (`web/player.js`).
+    #[cfg_attr(not(target_os = "emscripten"), allow(dead_code))]
+    pub fn web_screen(&self) -> (&'static str, bool) {
+        if let Some(m) = &self.menu {
+            let page = m.top().0;
+            let name = match page {
+                Page::Journeys => "Journeys",
+                Page::Pause => "Pause",
+                Page::Settings => "Settings",
+                Page::Statistics => "Statistics",
+                Page::StarMap => "StarMap",
+                Page::Chapter => "Chapter",
+                Page::Journal => "Journal",
+            };
+            let paused = self.mode != Mode::Title && matches!(page, Page::Pause | Page::Settings | Page::Statistics);
+            return (name, paused);
+        }
+        if self.ending.is_some() {
+            return ("Ending", false);
+        }
+        if self.dialog.is_some() {
+            return ("Dialog", false);
+        }
+        let name = match self.mode {
+            Mode::Title => "Title",
+            Mode::Play => "Play",
+            Mode::Fly => "Fly",
+        };
+        (name, false)
     }
 
     /// A value for `LITTLEPRINCE_SCRIPT` checks, by name (see `script`).

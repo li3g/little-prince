@@ -196,10 +196,12 @@ pub struct Hero {
     joints: Vec<[f32; 3]>,
 }
 
-/// Where the app's assets are: beside the binary on the device, in the
-/// crate when running from `target/`.
+/// Where the app's assets are: beside the binary on the device, in `/assets`
+/// on the web preload filesystem, or in the crate when running from `target/`.
 pub fn assets_dir() -> PathBuf {
     let mut c = Vec::new();
+    #[cfg(target_os = "emscripten")]
+    c.push(PathBuf::from("/assets"));
     if let Ok(exe) = std::env::current_exe() {
         if let Some(d) = exe.parent().and_then(|p| p.parent()) {
             c.push(d.join("assets"));

@@ -304,20 +304,46 @@ pub struct Store {
 }
 
 /// Makes a rename in `dir` durable. On Unix the folder itself is synced; Windows cannot open a
-/// folder as a file (and NTFS journals renames), so there it is a no-op.
-#[cfg(unix)]
+/// folder as a file (and NTFS journals renames), and Emscripten MEMFS keeps files in JS storage.
+#[cfg(all(unix, not(target_os = "emscripten")))]
 fn sync_dir(dir: &std::path::Path) -> std::io::Result<()> {
     std::fs::File::open(dir)?.sync_all()
 }
 
-#[cfg(not(unix))]
+#[cfg(any(not(unix), target_os = "emscripten"))]
 fn sync_dir(_dir: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "emscripten")]
+extern "C" {
+    fn lp_restore_save();
+    fn lp_flush_save(file: i32) -> i32;
+    fn lp_remove_save(file: i32) -> i32;
+}
+
+#[cfg(target_os = "emscripten")]
+fn web_file_id(name: &str) -> Option<i32> {
+    match name {
+        "settings.txt" => Some(0),
+        "slot1.txt" => Some(1),
+        "slot2.txt" => Some(2),
+        "slot3.txt" => Some(3),
+        _ => None,
+    }
+}
+
 impl Store {
     pub fn from_env(enabled: bool) -> Store {
-        let dir = std::env::var_os("GIZLET_SAVE_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("save"));
+        #[cfg(target_os = "emscripten")]
+        if enabled {
+            unsafe { lp_restore_save() };
+        }
+        let dir = if cfg!(target_os = "emscripten") {
+            PathBuf::from("/save")
+        } else {
+            std::env::var_os("GIZLET_SAVE_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("save"))
+        };
         Store { dir: enabled.then_some(dir), failed: false }
     }
 
@@ -354,7 +380,11 @@ impl Store {
         if let Err(e) = &ok {
             eprintln!("littleprince: could not save {name}: {e}");
         }
-        self.failed = ok.is_err();
+        #[cfg(target_os = "emscripten")]
+        let flushed = ok.is_ok() && web_file_id(name).is_none_or(|id| unsafe { lp_flush_save(id) } == 1);
+        #[cfg(not(target_os = "emscripten"))]
+        let flushed = ok.is_ok();
+        self.failed = !flushed;
         !self.failed
     }
 
@@ -394,7 +424,11 @@ impl Store {
         if let Err(e) = &ok {
             eprintln!("littleprince: could not clear {name}: {e}");
         }
-        self.failed = ok.is_err();
+        #[cfg(target_os = "emscripten")]
+        let flushed = ok.is_ok() && web_file_id(&name).is_none_or(|id| unsafe { lp_remove_save(id) } == 1);
+        #[cfg(not(target_os = "emscripten"))]
+        let flushed = ok.is_ok();
+        self.failed = !flushed;
         !self.failed
     }
 

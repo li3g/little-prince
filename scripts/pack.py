@@ -2,6 +2,7 @@ import hashlib
 import json
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tomllib
 import zipfile
@@ -25,9 +26,17 @@ if "color" in spec:
 for key in ("target", "tier", "entry"):
     manifest[key] = package[key]
 manifest["icon"] = "icon.png"
+metadata = json.loads(subprocess.check_output([
+    "cargo", "metadata", "--locked", "--format-version=1", "--filter-platform", target,
+]))
+licenses = app / "licenses"
+licenses.mkdir(exist_ok=True)
+for crate, filename in (("rayui", "rayui-MIT.txt"), ("gizlet-device-input", "gizlet-device-input-MIT.txt")):
+    crate_dir = next(Path(pkg["manifest_path"]).parent for pkg in metadata["packages"] if pkg["name"] == crate)
+    shutil.copyfile(crate_dir / "LICENSE", licenses / filename)
 shutil.copyfile(spec["icon"], app / manifest["icon"])
 (app / "manifest.json").write_text(
-    json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n"
 )
 
 output = app.parent / "{id}-{version}-{target}-{tier}.gzl".format(**manifest)
@@ -38,7 +47,7 @@ for path in paths:
     with path.open("rb") as source:
         digest = hashlib.file_digest(source, "sha256").hexdigest()
     checksums.append(f"{digest}  {path.relative_to(app).as_posix()}\n")
-checksum_path.write_text("".join(checksums), encoding="utf-8")
+checksum_path.write_text("".join(checksums), encoding="utf-8", newline="\n")
 with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED, allowZip64=False) as archive:
     for path in [*paths, checksum_path]:
         archive.write(path, path.relative_to(app).as_posix())

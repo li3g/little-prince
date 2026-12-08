@@ -60,7 +60,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// the player presses FN, so it leaves its loop and saves first.
 static STOP: AtomicBool = AtomicBool::new(false);
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "emscripten")))]
 fn stop_on_sigterm() {
     extern "C" fn stop(_: libc::c_int) {
         STOP.store(true, Ordering::Relaxed);
@@ -68,11 +68,31 @@ fn stop_on_sigterm() {
     unsafe { libc::signal(libc::SIGTERM, stop as extern "C" fn(libc::c_int) as libc::sighandler_t) };
 }
 
-#[cfg(not(unix))]
+#[cfg(any(not(unix), target_os = "emscripten"))]
 fn stop_on_sigterm() {}
 
 /// Without a window system: raylib's DRM platform on the whole panel.
 const KMS: bool = cfg!(feature = "gizlet-os");
+
+#[cfg(target_os = "emscripten")]
+fn browser_framebuffer() -> (i32, i32) {
+    extern "C" {
+        fn lp_screen_pixels(axis: i32) -> i32;
+    }
+    unsafe { (lp_screen_pixels(0), lp_screen_pixels(1)) }
+}
+
+/// Whether the game is in front. In a browser that is gizlet-input's answer: inside the gizlet.io
+/// player the game's frame never has the focus, and the player says whether its page is in front.
+#[cfg(target_os = "emscripten")]
+fn window_in_front() -> bool {
+    extern "C" {
+        fn emscripten_run_script_int(script: *const std::ffi::c_char) -> i32;
+    }
+    let script =
+        c"globalThis.gizletInput?.active ? (globalThis.gizletInput.active() ? 1 : 0) : (document.hasFocus() ? 1 : 0)";
+    unsafe { emscripten_run_script_int(script.as_ptr()) == 1 }
+}
 
 fn env_size(name: &str) -> Option<(i32, i32)> {
     let v = std::env::var(name).ok()?;
@@ -84,12 +104,26 @@ fn env_on(name: &str) -> bool {
     std::env::var(name).is_ok_and(|v| v == "1")
 }
 
-/// Where the 640×480 canvas goes on the screen, letterboxed.
-fn view() -> (Rectangle, f32) {
-    let (sw, sh) = unsafe { (ffi::GetRenderWidth() as f32, ffi::GetRenderHeight() as f32) };
-    let k = (sw / gl::W as f32).min(sh / gl::H as f32);
+/// The drawing area and window pixels per drawing unit. On macOS a high-DPI
+/// window draws in framebuffer pixels inside `BeginMode2D`; elsewhere raylib
+/// scales points itself.
+fn surface() -> (f32, f32, f32) {
+    unsafe {
+        if cfg!(target_os = "macos") {
+            (ffi::GetRenderWidth() as f32, ffi::GetRenderHeight() as f32, 1.0)
+        } else {
+            (ffi::GetScreenWidth() as f32, ffi::GetScreenHeight() as f32, ffi::GetWindowScaleDPI().x.max(1.0))
+        }
+    }
+}
+
+/// Where the 640×480 canvas goes on the screen, letterboxed: `(dest, zoom, px)`,
+/// where `px` is physical pixels per canvas pixel for font and HUD caches.
+fn view() -> (Rectangle, f32, f32) {
+    let (sw, sh, dpi) = surface();
+    let k = (sw / gl::W as f32).min(sh / gl::H as f32).max(0.05);
     let (w, h) = (gl::W as f32 * k, gl::H as f32 * k);
-    (Rectangle { x: ((sw - w) / 2.0).floor(), y: ((sh - h) / 2.0).floor(), width: w, height: h }, k)
+    (Rectangle { x: ((sw - w) / 2.0).floor(), y: ((sh - h) / 2.0).floor(), width: w, height: h }, k, k * dpi)
 }
 
 fn main() {
@@ -99,10 +133,13 @@ fn main() {
         return;
     }
     let capture = std::env::var("LITTLEPRINCE_CAPTURE").ok();
-    let (w, h) = if KMS { (0, 0) } else { env_size("LITTLEPRINCE_WINDOW").unwrap_or((1280, 960)) };
+    let asked = env_size("LITTLEPRINCE_WINDOW");
     let mut flags = F::FLAG_VSYNC_HINT as u32;
-    if !KMS {
+    if !KMS && !cfg!(target_os = "emscripten") {
         flags |= F::FLAG_WINDOW_RESIZABLE as u32;
+        if capture.is_none() {
+            flags |= F::FLAG_WINDOW_HIGHDPI as u32;
+        }
     }
     if capture.is_some() {
         flags |= F::FLAG_WINDOW_HIDDEN as u32;
@@ -110,6 +147,19 @@ fn main() {
     unsafe {
         ffi::SetTraceLogLevel(if KMS { ffi::TraceLogLevel::LOG_INFO } else { ffi::TraceLogLevel::LOG_WARNING } as i32);
         ffi::SetConfigFlags(flags);
+        // A capture never becomes the front app on a Mac: no Dock icon, no menu bar,
+        // no focus taken from whatever the person is doing (GLFW_COCOA_MENUBAR).
+        #[cfg(all(target_os = "macos", not(feature = "gizlet-os")))]
+        if capture.is_some() {
+            extern "C" {
+                fn glfwInitHint(hint: i32, value: i32);
+            }
+            glfwInitHint(0x0005_1002, 0);
+        }
+        #[cfg(not(target_os = "emscripten"))]
+        let (w, h) = if KMS { (0, 0) } else { asked.unwrap_or((640, 480)) };
+        #[cfg(target_os = "emscripten")]
+        let (w, h) = browser_framebuffer();
         ffi::InitWindow(w, h, c"The Little Prince · 小王子".as_ptr());
         // raylib reports the window ready even when the DRM platform failed
         // (another program holding the display); then no GL context exists.
@@ -117,10 +167,20 @@ fn main() {
             eprintln!("littleprince: the display could not be opened (is another program using it?)");
             std::process::exit(1);
         }
+        // Open small, then grow to fit the screen: macOS refuses a window taller than its screen.
+        if !KMS && !cfg!(target_os = "emscripten") && asked.is_none() && capture.is_none() {
+            let m = ffi::GetCurrentMonitor();
+            let (mw, mh) = (ffi::GetMonitorWidth(m), ffi::GetMonitorHeight(m));
+            let k = ((mw as f32 * 0.85) / gl::W as f32).min((mh as f32 * 0.82) / gl::H as f32).clamp(1.0, 2.0);
+            let (ww, wh) = ((gl::W as f32 * k) as i32, (gl::H as f32 * k) as i32);
+            ffi::SetWindowSize(ww, wh);
+            ffi::SetWindowPosition((mw - ww) / 2, ((mh - wh) / 2).max(30));
+        }
         // raylib's one batch buffer is rewritten at every flush; on Panfrost
         // rewriting a buffer the frame still uses stalls the CPU for
         // milliseconds. Many buffers in rotation keep each flush on a fresh one.
-        let buffers = std::env::var("LITTLEPRINCE_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(48);
+        let default_buffers = if cfg!(target_os = "emscripten") { 1 } else { 48 };
+        let buffers = std::env::var("LITTLEPRINCE_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(default_buffers);
         if buffers > 1 {
             let batch = Box::leak(Box::new(ffi::rlLoadRenderBatch(buffers, 1024)));
             ffi::rlSetRenderBatchActive(batch);
@@ -129,7 +189,7 @@ fn main() {
         // 0 leaves the pace to the display's vsync (78 Hz on the R36S panel).
         ffi::SetTargetFPS(std::env::var("LITTLEPRINCE_FPS").ok().and_then(|v| v.parse().ok()).unwrap_or(60));
         ffi::rlSetClipPlanes(0.05, 150.0);
-        if !KMS {
+        if !KMS && !cfg!(target_os = "emscripten") {
             ffi::SetWindowMinSize(320, 240);
         }
     }
@@ -142,7 +202,7 @@ fn main() {
         };
     let lang =
         if std::env::var("GIZLET_LANG").is_ok_and(|v| v.starts_with("en")) { text::Lang::En } else { text::Lang::Zh };
-    let zoom = view().1.max(1.0);
+    let zoom = view().2.max(1.0);
     let mut controls = input::Controls::new();
     let mut app = App::new(lang, zoom, audio, save::Store::from_env(capture.is_none()));
     if env_on("LITTLEPRINCE_AUTOPLAY") {
@@ -165,7 +225,19 @@ fn main() {
     controls.replay = replay.is_some();
     let mut steps = 0u32;
     stop_on_sigterm();
+    #[cfg(target_os = "emscripten")]
+    let mut framebuffer = unsafe { (ffi::GetScreenWidth(), ffi::GetScreenHeight()) };
+    #[cfg(target_os = "emscripten")]
+    let mut reported_screen = None;
     while !unsafe { ffi::WindowShouldClose() } && !STOP.load(Ordering::Relaxed) {
+        #[cfg(target_os = "emscripten")]
+        {
+            let next = browser_framebuffer();
+            if next != framebuffer {
+                unsafe { ffi::SetWindowSize(next.0, next.1) };
+                framebuffer = next;
+            }
+        }
         let frame = prof::start_frame();
         let fixed = capture.is_some() || replay.is_some();
         let dt = if fixed { 1.0 / 60.0 } else { unsafe { ffi::GetFrameTime() }.min(0.1) };
@@ -182,12 +254,28 @@ fn main() {
             break;
         }
         controls.poll(dt, now);
+        #[cfg(target_os = "emscripten")]
+        if !window_in_front() && app.mode != Mode::Title && !app.autoplay && app.menu.is_none() {
+            app.open_menu(menu::Page::Pause);
+        }
         if capture.is_none() {
             app.update(dt, &controls);
         }
+        #[cfg(target_os = "emscripten")]
+        {
+            let state = app.web_screen();
+            if reported_screen != Some(state) {
+                extern "C" {
+                    fn emscripten_run_script(script: *const std::ffi::c_char);
+                }
+                let script = CString::new(format!("globalThis.lpScreen?.('{}', {})", state.0, state.1)).unwrap();
+                unsafe { emscripten_run_script(script.as_ptr()) };
+                reported_screen = Some(state);
+            }
+        }
         prof::mark("update");
-        let (dest, k) = view();
-        app.fonts.begin_frame(k);
+        let (dest, k, px) = view();
+        app.fonts.begin_frame(px);
         let direct = app.gl.direct(app.fx_level);
         // Behind an open book there is nothing to draw.
         let covered = app.hud && app.book_covers();
@@ -196,8 +284,8 @@ fn main() {
             app.prepare_post();
         }
         if app.hud {
-            hud::prepare(&app, k);
-            book::prepare(&app, k);
+            hud::prepare(&app, px);
+            book::prepare(&app, px);
         }
         prof::mark("hud-prepare");
         unsafe {
@@ -208,13 +296,9 @@ fn main() {
             // replaces the full-screen blended background rectangle.
             ffi::ClearBackground(if covered { book::NIGHT } else { gl::rgb(0x000000) });
         }
-        if covered {
-        } else if direct {
+        if !covered && direct {
             app.render(true);
-        } else {
-            app.present(dest);
         }
-        prof::mark("post");
         unsafe {
             ffi::BeginMode2D(Camera2D {
                 offset: Vector2 { x: dest.x, y: dest.y },
@@ -223,6 +307,10 @@ fn main() {
                 zoom: k,
             });
         }
+        if !covered && !direct {
+            app.present(Rectangle { x: 0.0, y: 0.0, width: gl::W as f32, height: gl::H as f32 });
+        }
+        prof::mark("post");
         if app.hud {
             hud::draw(&app);
         }
