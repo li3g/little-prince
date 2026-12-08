@@ -34,7 +34,7 @@ pub fn enable(split: bool, wait: bool) {
         p.on = true;
         p.split = split;
         p.wait = wait;
-        #[cfg(unix)]
+        #[cfg(all(unix, not(target_os = "emscripten")))]
         unsafe {
             let f = libc::dlsym(libc::RTLD_DEFAULT, c"glFinish".as_ptr());
             if !f.is_null() {
@@ -114,13 +114,13 @@ pub fn mark(name: &'static str) {
 
 /// Seconds of CPU time the calling thread has used.
 fn thread_cpu() -> f64 {
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "emscripten")))]
     unsafe {
         let mut ts: libc::timespec = std::mem::zeroed();
         libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts);
         ts.tv_sec as f64 + ts.tv_nsec as f64 * 1e-9
     }
-    #[cfg(not(unix))]
+    #[cfg(any(not(unix), target_os = "emscripten"))]
     0.0
 }
 

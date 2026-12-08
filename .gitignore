@@ -2,4 +2,5 @@
 /save
 /dist
 /shots
+/web/node_modules
 .DS_Store

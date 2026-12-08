@@ -52,7 +52,7 @@ A 3D game for [Gizlet OS](https://github.com/gizlet/os) handhelds such as the R3
 
 ## Play on a Mac
 
-The Store has no Mac package yet (see [Release](#release)), so run it from source. You need [rustup](https://rustup.rs), CMake (raylib-sys builds raylib for the desktop) and [Git LFS](https://git-lfs.com) for the models and images.
+Install it from the Store in [Gizlet Launcher for macOS](https://github.com/gizlet/macos) (Apple Silicon and Intel packages), which keeps each profile's journeys apart in `GIZLET_SAVE_DIR`, or run and package it from source. You need [rustup](https://rustup.rs), CMake (raylib-sys builds raylib for the desktop) and [Git LFS](https://git-lfs.com) for the models and images.
 
 The interface uses [rayui v0.4.1](https://github.com/gizlet/rayui/releases/tag/v0.4.1) for text drawing and measurement. To preview the Runtime typeface on a desktop, set `GIZLET_FONT_DIR` to the directory containing `GizletSans-Regular.ttf` and `GizletSans-Bold.ttf`. With the variable unset or an incomplete font pair, rayui uses its bundled fonts. Use the `dialog-long`, `chapter`, `turn`, `journal` and `settings` capture scenes with `LITTLEPRINCE_WINDOW=640x480` to check both font paths.
 
@@ -60,6 +60,13 @@ The interface uses [rayui v0.4.1](https://github.com/gizlet/rayui/releases/tag/v
 git lfs install
 cd little-prince
 ./scripts/dev.sh run --release
+```
+
+To build the macOS `.gzl` packages (Apple Silicon and Intel) with Python 3.11 or newer (set `PYTHON` if macOS's `/usr/bin/python3` is older):
+
+```sh
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+./scripts/dev.sh package aarch64-apple-darwin x86_64-apple-darwin
 ```
 
 | Keys | Button | Action |
@@ -113,6 +120,22 @@ scripts/play-tests.sh
 
 `scripts/play-tests.sh` plays the button replays in `tests/scripts` on the desktop build, each group of them on a fresh save folder: starting a journey, coming back to it, deleting it, finishing the three planets' tasks in turn, and the whole story on one journey, from a new journey through the ending to free play (about six and a half minutes).
 
+## Play in the browser
+
+Every release includes a `wasm32-unknown-emscripten` web package, so anyone can try the game at gizlet.io with **Play online**. Controls come through `gizlet-input` (`/sdk/input/1.js` on the host), saves persist via `guest().storage`, and gameplay pauses automatically when the player page moves to the background (`guest().active()`).
+
+To build and test the browser version locally, install [Emscripten 7.0.1](https://emscripten.org), Python 3.11 or newer, Node.js, and the Rust `wasm32-unknown-emscripten` target:
+
+```sh
+source /path/to/emsdk/emsdk_env.sh
+rustup target add wasm32-unknown-emscripten
+npm ci --prefix web && web/node_modules/.bin/playwright install chromium
+./scripts/dev.sh package wasm32-unknown-emscripten
+./scripts/dev.sh test-web
+```
+
+`./scripts/dev.sh web` builds `dist/web/index.html` with the preloaded models and licenses (set `GIZLET_INPUT_URL=https://gizlet.io/sdk/input/1.js` when hosting on a static site without `/sdk/`). `./scripts/dev.sh test-web` plays through the game in Chromium twice: standalone in its handheld shell and inside a sandboxed gizlet.io player frame.
+
 ## Play on Windows
 
 Install it from the Store in [Gizlet Launcher for Windows](https://github.com/gizlet/windows), which keeps each profile's journeys apart in `GIZLET_SAVE_DIR`. The Windows x64 package is built on Windows from Git Bash, with Python 3.11 or newer, the Rust `x86_64-pc-windows-msvc` target and Visual Studio's C++ tools, CMake and LLVM (set `LIBCLANG_PATH` to `C:\Program Files\LLVM\bin` if bindgen cannot find libclang):
@@ -155,11 +178,9 @@ Do not pin the GPU clock by hand: setting `min_freq` of `/sys/class/devfreq/ff40
 
 ## Release
 
-Pull requests run `.github/workflows/store-ci.yml` to test and package the game for Gizlet OS and Windows x64. Every push to `main`, including documentation changes, publishes both packages to the Store's dev channel as `v<version>-dev.<run number>` on a GitHub pre-release. To retry a development release, rerun the latest workflow on `main`.
+Pull requests run `.github/workflows/store-ci.yml` to test and package the game for Gizlet OS (`aarch64-unknown-linux-gnu`), Windows x64 (`x86_64-pc-windows-msvc`), macOS Apple Silicon and Intel (`aarch64-apple-darwin`, `x86_64-apple-darwin`), and the web (`wasm32-unknown-emscripten`). Every push to `main`, including documentation changes, publishes all five packages to the Store's dev channel as `v<version>-dev.<run number>` on a GitHub pre-release. To retry a development release, rerun the latest workflow on `main`.
 
 To publish to the default stable channel, push the tag `v<version>` on a commit in `main` whose `gizlet.toml` declares that version. After a stable release, raise the plain version in a pull request so upcoming dev builds sort above it.
-
-The game runs on macOS, and `scripts/package.sh` can build `aarch64-apple-darwin` and `x86_64-apple-darwin` packages, but they are not published yet: GitHub never started a hosted macOS runner for this repository (each attempt was cancelled after 15 minutes in the queue), so CI cannot build them for a release. When it can, declare both targets as `full` packages in `gizlet.toml` and add the macOS job from gizlet/skill's Store CI template, which runs `./scripts/dev.sh package aarch64-apple-darwin x86_64-apple-darwin`.
 
 ## Layout
 
@@ -168,7 +189,7 @@ The game runs on macOS, and `scripts/package.sh` can build `aarch64-apple-darwin
 | `gizlet.toml` | The app manifest |
 | `AGENTS.md` | Commands and rules for coding agents |
 | `ASSETS.md` | Each shipped asset with its source and license |
-| `scripts/dev.sh` | `run`, `build`, `test` and `package [TARGET...]`, the commands CI also runs |
+| `scripts/dev.sh` | `run`, `build`, `test`, `package [TARGET...]`, `web` and `test-web`, the commands CI also runs |
 | `.github/workflows/store-ci.yml` | Pull-request checks and Store releases |
 | `src/main.rs` | The window, the frame loop, captures |
 | `src/app.rs` | Modes, the follow camera, autoplay, flights between planets, effects from footsteps and landings, the render order |
@@ -192,7 +213,8 @@ The game runs on macOS, and `scripts/package.sh` can build `aarch64-apple-darwin
 | `src/stats.rs` | CPU, memory, temperature and clock readings |
 | `src/prof.rs` | The frame profiler |
 | `src/input.rs` | Controls via [gizlet/device-input](https://github.com/gizlet/device-input) (keyboard, gamepads and Gizlet OS evdev), menu repeat and script replay |
-| `scripts/package.sh`, `scripts/pack.py`, `scripts/zig-cc`, `scripts/msvc-static-crt.cmake` | The Gizlet OS, Windows and macOS builds and `.gzl` packaging |
+| `scripts/package.sh`, `scripts/pack.py`, `scripts/web.sh`, `scripts/zig-cc`, `scripts/msvc-static-crt.cmake` | The Gizlet OS, Windows, macOS and WebAssembly builds and `.gzl` packaging |
+| `web/` | Browser handheld shell (`index.html`, `handheld.css`, `handheld.js`, `player.js`), Emscripten save bridge (`saves.js`) and Playwright checks (`playtest.mjs`, `playtest-hosted.mjs`) |
 | `assets/` | The hero, the lamplighter and the fox, fallback font notices and the icon |
 | `scripts/npc.py` | Turns Quaternius's models into the lamplighter and the fox (run with Blender) |
 
