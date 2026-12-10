@@ -119,7 +119,7 @@ impl Controls {
     }
 
     pub fn poll(&mut self, dt: f32, time: f64) {
-        let frame = if self.replay { Frame::default() } else { self.input.read(time, false) };
+        let frame = if self.replay { Frame::default() } else { self.input.read(time) };
         self.update(&frame, dt);
     }
 

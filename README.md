@@ -54,7 +54,7 @@ A 3D game for [Gizlet OS](https://github.com/gizlet/os) handhelds such as the R3
 
 Install it from the Store in [Gizlet Launcher for macOS](https://github.com/gizlet/macos) (Apple Silicon and Intel packages), which keeps each profile's journeys apart in `GIZLET_SAVE_DIR`, or run and package it from source. You need [rustup](https://rustup.rs), CMake (raylib-sys builds raylib for the desktop) and [Git LFS](https://git-lfs.com) for the models and images.
 
-The interface uses [rayui v0.4.1](https://github.com/gizlet/rayui/releases/tag/v0.4.1) for text drawing and measurement. To preview the Runtime typeface on a desktop, set `GIZLET_FONT_DIR` to the directory containing `GizletSans-Regular.ttf` and `GizletSans-Bold.ttf`. With the variable unset or an incomplete font pair, rayui uses its bundled fonts. Use the `dialog-long`, `chapter`, `turn`, `journal` and `settings` capture scenes with `LITTLEPRINCE_WINDOW=640x480` to check both font paths.
+The interface uses [rayui v0.5.0](https://github.com/gizlet/rayui/releases/tag/v0.5.0) for text drawing and measurement. To preview the Runtime typeface on a desktop, set `GIZLET_FONT_DIR` to the directory containing `GizletSans-Regular.ttf` and `GizletSans-Bold.ttf`. With the variable unset or an incomplete font pair, rayui uses its bundled fonts. Use the `dialog-long`, `chapter`, `turn`, `journal` and `settings` capture scenes with `LITTLEPRINCE_WINDOW=640x480` to check both font paths.
 
 ```sh
 git lfs install
